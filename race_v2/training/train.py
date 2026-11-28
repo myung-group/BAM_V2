@@ -1221,6 +1221,9 @@ def train(cfg: Dict):
     # multi-node data parallel (review §13): one JAX process per node or per GPU, launched by srun with
     # BAM_DISTRIBUTED=1 (race_v2/__init__.py starts jax.distributed); no-op for a single process
     init_distributed()
+    # the force / stress loss needs second derivatives: the custom edge kernel (BAM_EDGE_TP=csr) is inference-only
+    from race_v2.kernels.edge_tp import require_first_order_context
+    require_first_order_context("train")
     if os.environ.get("BAM_STACK_DUMP_SECS"):
         # debugging hangs (e.g. a multi-process collective): print every thread's stack periodically
         import faulthandler

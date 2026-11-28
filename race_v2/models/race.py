@@ -18,6 +18,7 @@ Changes from original:
 
 """
 
+import contextlib
 from typing import Optional, Sequence, Tuple, Dict, Union
 
 import e3nn_jax as e3nn
@@ -103,28 +104,420 @@ def cue_edge_tensor_product(
     irreps_out: e3nn.Irreps,
     node_feats: jax.Array,       # (n_nodes, irreps_in.dim)   e3nn (mul_ir) layout
     sh: jax.Array,               # (n_edges, sh_irreps.dim)   mul = 1, layout irrelevant
-    weights: jax.Array,          # (n_edges, n_weights)
+    weights: jax.Array,          # (n_edges, n_weights), or (n_unique, n_weights) with weight_index
     senders: jax.Array,
     receivers: jax.Array,
-    method: str = "uniform_1d",
+    method: Optional[str] = None,               # None: BAM_EDGE_TP (cue -> "uniform_1d", csr -> "csr"); or a cue method
+    weight_index: Optional[jax.Array] = None,   # (n_edges,) row of `weights` of every edge (HALF_EDGE)
+    raw: bool = False,                          # True: (out_irreps, array in the kernel's ir_mul layout), no transposes
+    radial_last=None,                           # (h, w_last, precision): weights = h @ w_last (radial MLP last layer)
+    x_kernel: bool = False,                     # node_feats already in the kernel (ir_mul) layout (impl_jax4)
+    out_scale: Optional[float] = None,          # raw + csr + BAM_EDGE_TP_OUT=lsplit: out * out_scale as a TUPLE of
+                                                # per-degree blocks [n, (2l+1) k_l C] (the kernel applies the scale)
 ) -> e3nn.IrrepsArray:
     """sum_{j in N(i)} w_ij * (x_j (x) Y(r_ij)), fused gather/TP/scatter.
 
     cuEquivariance operands use the ir_mul layout; the (cheap, per-node)
     transposes convert from/to the e3nn-jax mul_ir layout.
+    method "csr" (BAM_EDGE_TP=csr): the custom receiver-run kernels of race_v2.kernels.edge_tp on the same operands and
+    layout, over the receiver segments of the current edge_segments(...) context (RACE._prelude builds them once per
+    call; built here when none match these receivers).  First derivatives only.
+    radial_last = (h, w_last, precision) instead of weights (None): the radial MLP's last bias-free layer, weights =
+    h @ w_last; with csr and a weight_index the mixed backward (edge_tp.edge_tensor_product_lastlayer: dw per edge, the
+    last-layer dX GEMM on the edge rows, no memset / atomics); otherwise the product is formed here.
     """
     import cuequivariance_jax as cuex
+    if method is None:
+        method = "csr" if _edge_tp_method() == "csr" else "uniform_1d"
     e = _cue_descriptor(irreps_in, sh_irreps, irreps_out)
     poly = e.polynomial
     out_irreps = e3nn.Irreps(str(e.outputs[0].irreps))
-    x = _mul_ir_to_ir_mul(irreps_in, node_feats)
-    [out] = cuex.segmented_polynomial(
-        poly, [weights, x, sh],
-        [jax.ShapeDtypeStruct((node_feats.shape[0], poly.outputs[0].size), node_feats.dtype)],
-        [None, senders, None, receivers],
-        method=method,
-    )
+    x = node_feats if x_kernel else _mul_ir_to_ir_mul(irreps_in, node_feats)
+    # impl_jax4 91 (BAM_EDGE_TP_OUT=lsplit): the big csr kernels write one array per output degree (see _j4)
+    lsplit = (method == "csr" and raw and out_scale is not None and len(e3nn.Irreps(irreps_in)) > 1
+              and _j4("BAM_EDGE_TP_OUT") == "lsplit")
+    okw = dict(olay="lsplit", scale=float(out_scale)) if lsplit else {}
+    if radial_last is not None and not (method == "csr" and weight_index is not None):
+        h_l, w_l, prec_l = radial_last[:3]
+        with (jax.default_matmul_precision(prec_l) if prec_l else contextlib.nullcontext()):
+            weights = jnp.dot(h_l, w_l)
+        radial_last = None
+    if method == "csr":
+        from race_v2.kernels import edge_tp as ETP
+        n_out = node_feats.shape[0]
+        segs = EDGE_SEGS
+        if (segs is None or segs.receivers is not receivers or segs.n_out != n_out
+                or segs.n_edges != receivers.shape[0]):
+            # no segments of this edge list in the context (direct callers, rematerialised layers): build them here
+            segs = ETP.build_segments(receivers, EDGE_REAL if EDGE_REAL is not None else receivers.shape[0], n_out)
+        if radial_last is not None:
+            h_l, w_l, prec_l = radial_last[:3]
+            if len(radial_last) > 3:                              # BAM_EDGE_TP_U_BWD=pfirst: (h, w_last, precision, p_rows)
+                if isinstance(radial_last[3], tuple) and isinstance(radial_last[3][0], str):
+                    if radial_last[3][0] == "sor":                # =sor: (..., ("sor",))
+                        okw = dict(okw, sor=True)
+                    else:
+                        okw = dict(okw, gather=radial_last[3][1:])    # =mixedg: (..., ("gather", r1, r2))
+                elif isinstance(radial_last[3], tuple):           # =split: (h, w_last, precision, (segs1, segs2, pp))
+                    okw = dict(okw, split=radial_last[3])
+                else:
+                    okw = dict(okw, p_rows=radial_last[3])
+            out = ETP.edge_tensor_product_lastlayer((str(irreps_in), str(sh_irreps), str(irreps_out)), h_l, w_l, x, sh,
+                                                    senders, segs, weight_index, receivers=receivers, precision=prec_l,
+                                                    **okw)
+        else:
+            out = ETP.edge_tensor_product((str(irreps_in), str(sh_irreps), str(irreps_out)), weights, x, sh, senders, segs,
+                                          weight_index=weight_index, receivers=receivers, **okw)
+        if lsplit:
+            assert sum(o.shape[1] for o in out) == poly.outputs[0].size and all(o.shape[0] == n_out for o in out)
+            return out_irreps, tuple(out)
+        assert out.shape == (n_out, poly.outputs[0].size), (out.shape, poly.outputs[0].size)
+    else:
+        [out] = cuex.segmented_polynomial(
+            poly, [weights, x, sh],
+            [jax.ShapeDtypeStruct((node_feats.shape[0], poly.outputs[0].size), node_feats.dtype)],
+            [weight_index, senders, None, receivers],
+            method=method,
+        )
+    if raw:
+        return out_irreps, out
     return e3nn.IrrepsArray(out_irreps, _ir_mul_to_mul_ir(out_irreps, out))
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Fast node path (environment BAM_NODE_FAST=1, read at trace time).  The node-wise part of a layer works on big
+# arrays (edge-kernel output 6,336, channel product 12,672 components per node) that the reference code moves between
+# the e3nn layout (mul, 2l+1) and the kernels' layout (2l+1, mul) several times; the linears are bound by that
+# memory traffic, not by their multiplications.  Here the big arrays stay in the kernel layout as contiguous
+# segments [n, 2l+1, channels] (one per tensor-product path) and every linear reads the segments directly:
+# y_l = (sum_p seg_p @ U_p) @ V.  Only the 2,048-component node features are converted at the boundaries.
+def _node_fast() -> bool:
+    import os
+    return os.environ.get("BAM_NODE_FAST", "0") == "1"
+
+
+def _static_inverse(norm):
+    """1 / norm as a Python float when norm is a trace-time constant (the kernel's scale attribute), else None."""
+    try:
+        return 1.0 / float(norm)
+    except Exception:   # noqa: BLE001  (a traced value)
+        return None
+
+
+_CUE_NODE_PRODUCT_CACHE: Dict[Tuple[str, int], object] = {}
+
+
+def _cue_node_product(irreps_1: e3nn.Irreps, mul: int):
+    """Channelwise product a_i (x) b_i of two arrays with irreps `mul` x irreps_1, all CG paths into irreps_1, as one
+    cuEquivariance polynomial a[iu] b[ju] -> C[ku] on the kernel layout.  One output segment (2l3+1, mul) per path, in
+    the order e3nn.tensor_product(...).axis_to_mul() puts the paths (sorted by output irrep, stable).
+    -> (polynomial, [output irrep of every segment])."""
+    key = (str(irreps_1), int(mul))
+    if key not in _CUE_NODE_PRODUCT_CACHE:
+        import numpy as _np
+        import cuequivariance as cue
+        d = cue.SegmentedTensorProduct.from_subscripts("iu,ju,ku+ijk")
+        irs = [ir for _, ir in irreps_1]
+        for ir in irs:
+            d.add_segment(0, (ir.dim, mul))
+            d.add_segment(1, (ir.dim, mul))
+        paths = [(i1, i2, ir3) for i1, a in enumerate(irs) for i2, b in enumerate(irs) for ir3 in a * b if ir3 in irs]
+        seg_irs = []
+        for k in sorted(range(len(paths)), key=lambda q: paths[q][2]):
+            i1, i2, ir3 = paths[k]
+            seg = d.add_segment(2, (ir3.dim, mul))
+            d.add_path(i1, i2, seg, c=_np.asarray(e3nn.clebsch_gordan(irs[i1].l, irs[i2].l, ir3.l)) * _np.sqrt(ir3.dim))
+            seg_irs.append(ir3)
+        _CUE_NODE_PRODUCT_CACHE[key] = (cue.SegmentedPolynomial.eval_last_operand(d), seg_irs)
+    return _CUE_NODE_PRODUCT_CACHE[key]
+
+
+def _split_cols(x: jax.Array, widths):
+    """Column blocks of x [n, sum(widths)] by lax.split (BAM_NODE_SPLIT=1, default) instead of one slice per block: the
+    transpose of a split is ONE concatenate of the block cotangents, the transpose of the slices a chain of pads + adds
+    (XLA fused it into one loop fusion over [n, 12,672] / [n, 6,336] reading every padded block: ~1 TB/s, 83_gap B).
+    The same numbers (exact; only a -0.0 / +0.0 sign of an all-zero cotangent block may differ).  Columns left over after
+    the blocks: one more (unused) split piece.  BAM_NODE_SPLIT=0: the slices (reference)."""
+    import os
+    widths = [int(v) for v in widths]
+    tot = sum(widths)
+    if os.environ.get("BAM_NODE_SPLIT", "1") == "0" or x.shape[-1] < tot:
+        out, off = [], 0
+        for wd in widths:
+            out.append(x[:, off:off + wd])
+            off += wd
+        return out
+    if x.shape[-1] > tot:
+        return list(jax.lax.split(x, widths + [x.shape[-1] - tot], axis=1))[:-1]
+    return list(jax.lax.split(x, widths, axis=1))
+
+
+def _segments(irreps: e3nn.Irreps, x: jax.Array):
+    """Array in the kernel layout -> ([n, 2l+1, mul] views, one per irrep block; their irreps)."""
+    irs = [ir for _, ir in irreps]
+    blocks = _split_cols(x, [mul * ir.dim for mul, ir in irreps])
+    segs = [b.reshape(x.shape[0], ir.dim, mul) for b, (mul, ir) in zip(blocks, irreps)]
+    return segs, irs
+
+
+def _to_segments(x: e3nn.IrrepsArray):
+    """e3nn IrrepsArray (mul, 2l+1) -> [n, 2l+1, mul] per irrep block (dense)."""
+    x = _dense(x)
+    segs, off = [], 0
+    for mul, ir in x.irreps:
+        segs.append(jnp.swapaxes(x.array[:, off:off + mul * ir.dim].reshape(x.shape[0], mul, ir.dim), 1, 2))
+        off += mul * ir.dim
+    return segs
+
+
+def _from_segments(irreps: e3nn.Irreps, segs) -> e3nn.IrrepsArray:
+    n = segs[0].shape[0]
+    return e3nn.IrrepsArray(irreps, jnp.concatenate([jnp.swapaxes(sg, 1, 2).reshape(n, -1) for sg in segs], axis=-1))
+
+
+def _linear_on_segments(linear, segs, seg_irs, channels: int, order: str):
+    """A (vanilla, bias-free) Linear applied to path segments [n, 2l+1, channels] without assembling its input.
+    order 'block': the input channels of an irrep are the segments one after the other (edge-kernel output);
+    'channel': channel-major, input channel = channel * n_paths + path (axis_to_mul of a channelwise product).
+    Low-rank blocks: (sum_p seg_p @ U_p) @ V.  -> [n, 2l+1, mul_out] per output block (zeros where nothing arrives)."""
+    lin = linear._linear
+    dtype = segs[0].dtype
+    table, count = {}, {}
+    for ins in lin.instructions:
+        if ins.i_in == -1:
+            raise NotImplementedError("fast node path: a linear with biases")
+        mul_in, ir = lin.irreps_in[ins.i_in]
+        name = f"w[{ins.i_in},{ins.i_out}] {lin.irreps_in[ins.i_in]},{lin.irreps_out[ins.i_out]}"
+        attr = linear._weight_name_mapping[name]
+        u = getattr(linear, attr).value.astype(dtype)
+        lv = linear._lowv_name(attr)
+        v = getattr(linear, lv).value.astype(dtype) if hasattr(linear, lv) else None
+        scale = ins.path_weight * (v.shape[0] ** -0.5 if v is not None else 1.0)
+        if mul_in % channels:
+            raise NotImplementedError(f"fast node path: {mul_in} input channels are not a multiple of {channels}")
+        k = mul_in // channels
+        p0 = count.get(ir, 0)
+        for q in range(k):
+            rows = u[q * channels:(q + 1) * channels] if order == "block" else u[q::k]
+            table[(ir, p0 + q)] = (ins.i_out, ins.i_in, rows, v, scale)
+        count[ir] = p0 + k
+    import os
+    acc, seen, groups = {}, {}, {}
+    for sg, ir in zip(segs, seg_irs):
+        p = seen.get(ir, 0)
+        seen[ir] = p + 1
+        if (ir, p) not in table:
+            continue
+        i_out, i_in, rows, v, scale = table[(ir, p)]
+        groups.setdefault((i_out, i_in), []).append((sg, rows, v, scale))
+    kcat = os.environ.get("BAM_NODE_KCAT", "1") != "0"
+    for key, items in groups.items():
+        _, _, v, scale = items[0]
+        if kcat and len(items) > 1:
+            # BAM_NODE_KCAT=1 (default, 87 C): the paths of one instruction as ONE matrix product with K = paths x channels
+            # (segments concatenated on the channel axis, their weight rows in the same order) instead of one K = channels
+            # product per path + adds: the same terms, only the order of the sum over paths changes (rounding)
+            t = jnp.concatenate([it[0] for it in items], axis=-1) @ jnp.concatenate([it[1] for it in items], axis=0)
+        else:
+            t = None
+            for sg, rows, _, _ in items:
+                t = sg @ rows if t is None else t + sg @ rows
+        acc[key] = (t, v, scale)
+    n = segs[0].shape[0]
+    outs = [None] * len(lin.irreps_out)
+    for (i_out, _), (t, v, scale) in acc.items():
+        y = (t @ v if v is not None else t) * scale
+        outs[i_out] = y if outs[i_out] is None else outs[i_out] + y
+    return [jnp.zeros((n, ir.dim, mul), dtype) if o is None else o for o, (mul, ir) in zip(outs, lin.irreps_out)]
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# impl_jax4 (91): producer layouts of the fast node path.  The J5 node path moved every big array between its
+# producer and the matrix product that reads it (profile job 22420, LPSC 17,836: 28 of 180 ms/step in slice /
+# concatenate / transpose kernels).  Three knobs, read at trace time (the J5 value of each reproduces J5):
+#   BAM_EDGE_TP_OUT = lsplit | seg     csr edge kernel: one output array per degree, [n, 2l+1, k_l * C] = the operand of
+#                                      linear_m's product of that degree (seg: one array [n, 6336], J5)
+#   BAM_NODE_PROD   = ffi | cue        the two channelwise node products by race_v2.kernels.node_tp (the same layout
+#                                      for linear_2 / linear_bl; operands as the linears write them) / cue polynomial (J5)
+#   BAM_NODE_LAYOUT = kernel | e3nn    the node features stay [n, 2l+1, mul] segments between the layers (linear_1,
+#                                      skip, x projection, Chebyshev recurrence read / write segments; the e3nn (mul,
+#                                      2l+1) array is still built for every other consumer and dead code when only the
+#                                      scalar block is read) / converted at every layer boundary (J5)
+# All three need BAM_NODE_FAST=1; lsplit also BAM_EDGE_TP=csr.  First derivatives only where a custom kernel is used.
+_J4_DEFAULTS = {"BAM_EDGE_TP_OUT": "lsplit", "BAM_NODE_PROD": "ffi", "BAM_NODE_LAYOUT": "kernel"}
+_J4_ALLOWED = {"BAM_EDGE_TP_OUT": ("lsplit", "seg"), "BAM_NODE_PROD": ("ffi", "cue"), "BAM_NODE_LAYOUT": ("kernel", "e3nn")}
+
+
+def _j4(name: str) -> str:
+    import os
+    v = (os.environ.get(name) or _J4_DEFAULTS[name]).strip().lower()
+    if v not in _J4_ALLOWED[name]:
+        raise ValueError(f"{name} must be one of {_J4_ALLOWED[name]}, got {v!r}")
+    return v
+
+
+def node_path_info() -> dict:
+    """The producer-layout knobs in effect (export metadata)."""
+    return {k: _j4(k) for k in _J4_DEFAULTS}
+
+
+# kernel-layout segments of an e3nn array made by _from_segments (BAM_NODE_LAYOUT=kernel): id(array) -> (array, segs).
+# Trace-time only; cleared by RACE._prelude (one table per traced model call).  A consumer that knows segments asks
+# _seg_get(x) and falls back to the e3nn array (identical numbers) when x is not tagged (another trace: checkpointed /
+# staged layers; rows cut by NODE_LIMIT; anything computed on the e3nn array).
+_SEG_TAGS: Dict[int, tuple] = {}
+
+
+def _seg_tag(x: e3nn.IrrepsArray, segs) -> e3nn.IrrepsArray:
+    if _j4("BAM_NODE_LAYOUT") == "kernel":
+        _SEG_TAGS[id(x.array)] = (x.array, list(segs))
+    return x
+
+
+def _seg_get(x):
+    if x is None or not _SEG_TAGS or not isinstance(x, e3nn.IrrepsArray):
+        return None
+    t = _SEG_TAGS.get(id(x.array))
+    return t[1] if (t is not None and t[0] is x.array) else None
+
+
+def _tagged_from_segments(irreps: e3nn.Irreps, segs) -> e3nn.IrrepsArray:
+    return _seg_tag(_from_segments(irreps, segs), segs)
+
+
+def _scalar_only(x, *linears):
+    """BAM_NODE_LAYOUT=kernel: x for a consumer whose Linear(s) read only l = 0 blocks (the readouts): for a tagged x
+    the e3nn array rebuilt from its l = 0 segments with ZEROS in the l > 0 blocks -- what such a consumer computes is
+    unchanged (those blocks are never read; separated_layer_norm normalises the scalars on their own), and neither the
+    forward conversion of the l > 0 segments nor the backward's padded cotangent + transposes exist.  Anything else
+    (untagged x, a Linear that reads an l > 0 block, an l = 0 block that is not a true scalar): x itself."""
+    segs = _seg_get(x)
+    if segs is None:
+        return x
+    for lin in linears:
+        f = getattr(lin, "_linear", None)
+        if f is None or any(ins.i_in != -1 and f.irreps_in[ins.i_in].ir.l != 0 for ins in f.instructions):
+            return x
+    if any(ir.l == 0 and not ir.is_scalar() for _, ir in x.irreps):
+        return x
+    n, dtype = segs[0].shape[0], segs[0].dtype
+    parts = [sg.reshape(n, -1) if ir.l == 0 else jnp.zeros((n, mul * ir.dim), dtype)
+             for sg, (mul, ir) in zip(segs, x.irreps)]
+    return e3nn.IrrepsArray(x.irreps, jnp.concatenate(parts, axis=-1))
+
+
+def _linear_on_blocks(linear, blocks, block_irs, channels: int, order: str):
+    """A (vanilla, bias-free) Linear on arrays that ARE its matrix-product operands: blocks[b] [n, 2l+1, k * channels] of
+    irrep block_irs[b], K index = path * channels + channel (the csr edge kernel's 'lsplit' output, the node_tp
+    products).  order: how the Linear's own input channels are numbered -- 'block' (path-major: the same index) or
+    'channel' (channel * k + path: axis_to_mul of a channelwise product; the weight rows are regrouped, a constant).
+    One product per instruction, then the low-rank V.  -> [n, 2l+1, mul_out] per output block (zeros where nothing
+    arrives).  The terms of _linear_on_segments with BAM_NODE_KCAT=1; only the operand is not assembled here."""
+    lin = linear._linear
+    dtype = blocks[0].dtype
+    n = blocks[0].shape[0]
+    by_ir = {}
+    for blk, ir in zip(blocks, block_irs):
+        if ir in by_ir:
+            raise NotImplementedError("fast node path (blocks): two blocks of one irrep")
+        by_ir[ir] = blk.reshape(n, ir.dim, -1)
+    outs, used = [None] * len(lin.irreps_out), set()
+    for ins in lin.instructions:
+        if ins.i_in == -1:
+            raise NotImplementedError("fast node path: a linear with biases")
+        mul_in, ir = lin.irreps_in[ins.i_in]
+        if ir in used or ir not in by_ir:
+            raise NotImplementedError(f"fast node path (blocks): input irrep {ir} of the linear twice / without a block")
+        used.add(ir)
+        blk = by_ir[ir]
+        if blk.shape[-1] != mul_in or mul_in % channels:
+            raise NotImplementedError(f"fast node path (blocks): block {blk.shape} for {mul_in} input channels")
+        name = f"w[{ins.i_in},{ins.i_out}] {lin.irreps_in[ins.i_in]},{lin.irreps_out[ins.i_out]}"
+        attr = linear._weight_name_mapping[name]
+        u = getattr(linear, attr).value.astype(dtype)
+        lv = linear._lowv_name(attr)
+        v = getattr(linear, lv).value.astype(dtype) if hasattr(linear, lv) else None
+        scale = ins.path_weight * (v.shape[0] ** -0.5 if v is not None else 1.0)
+        k = mul_in // channels
+        if order == "channel" and k > 1:
+            u = jnp.concatenate([u[q::k] for q in range(k)], axis=0)      # row path * channels + channel
+        t = blk @ u
+        y = (t @ v if v is not None else t) * scale
+        outs[ins.i_out] = y if outs[ins.i_out] is None else outs[ins.i_out] + y
+    return [jnp.zeros((n, ir.dim, mul), dtype) if o is None else o for o, (mul, ir) in zip(outs, lin.irreps_out)]
+
+
+def _vanilla_on_segments(linear, segs, seg_irs):
+    """A vanilla, bias-free Linear (irreps_in = one block per irrep) on kernel-layout segments [n, 2l+1, mul_in]:
+    y_l = path_weight * (seg_l @ W_l) with the folded weight of Linear._get_weight (W = r**-0.5 U V for a low-rank block),
+    i.e. the terms of the e3nn code path without its two layout changes.  -> [n, 2l+1, mul_out] per block of irreps_out
+    (None where nothing arrives), or None when the Linear is not of that form."""
+    lin = linear._linear
+    if getattr(linear, "linear_type", "vanilla") != "vanilla" or linear.channel_out is not None:
+        return None
+    irs_in = [ir for _, ir in lin.irreps_in]
+    if len(set(irs_in)) != len(irs_in) or list(seg_irs) != irs_in or any(ins.i_in == -1 for ins in lin.instructions):
+        return None
+    dtype = segs[0].dtype
+    outs = [None] * len(lin.irreps_out)
+    for ins in lin.instructions:
+        name = f"w[{ins.i_in},{ins.i_out}] {lin.irreps_in[ins.i_in]},{lin.irreps_out[ins.i_out]}"
+        w = linear._get_weight(name).astype(dtype)
+        y = ins.path_weight * (segs[ins.i_in] @ w)
+        outs[ins.i_out] = y if outs[ins.i_out] is None else outs[ins.i_out] + y
+    return outs
+
+
+from race_v2.models.linear import _indexed_tile, _tile_plan, _rows_take   # noqa: E402  (BAM_INDEXED_LINEAR=tiles helpers)
+
+
+def _indexed_on_segments(linear, species, segs, seg_irs):
+    """A species-indexed Linear on kernel-layout segments, BAM_INDEXED_LINEAR=present (linear._linear_indexed_present:
+    the same one-hot product per block, without the layout changes around it) or =tiles (impl_jax4 91: the rows gathered
+    into species-aligned tiles (_tile_plan), ONE batched product [T, B (2l+1), mul_in] @ W[species of the tile] per
+    block -- the multiplications of the indexed linear itself, not max_present times as many --, the result gathered
+    back; every row gets y_n = W[species_n]^T x_n exactly as before, the padding rows are zeros).
+    -> [n, 2l+1, mul_out] per block of irreps_out (None where nothing arrives), or None when this form does not apply."""
+    from race_v2.models import linear as LIN
+    lin = linear._linear
+    impl = LIN.indexed_linear_impl()
+    if (getattr(linear, "linear_type", None) != "indexed" or impl not in ("present", "tiles")
+            or linear.channel_out is not None):
+        return None
+    irs_in = [ir for _, ir in lin.irreps_in]
+    if len(set(irs_in)) != len(irs_in) or list(seg_irs) != irs_in or any(ins.i_in == -1 for ins in lin.instructions):
+        return None
+    dtype = segs[0].dtype
+    n = segs[0].shape[0]
+    s_max = LIN.indexed_max_present()
+    present = jnp.unique(species, size=s_max, fill_value=linear.num_indexed_weights - 1)
+    slot = jnp.searchsorted(present, species)
+    outs = [None] * len(lin.irreps_out)
+    if impl == "tiles":
+        B = _indexed_tile()
+        src, pos, tile_slot, T = _tile_plan(slot, n, s_max, B)
+        for ins in lin.instructions:
+            name = f"w[{ins.i_in},{ins.i_out}] {lin.irreps_in[ins.i_in]},{lin.irreps_out[ins.i_out]}"
+            w = linear._get_weight(name).astype(dtype)                   # (n_species, mul_in, mul_out)
+            sg = segs[ins.i_in]                                          # (n, d, mul_in)
+            d, mul_in = sg.shape[1], sg.shape[2]
+            wt = w[present][tile_slot]                                   # (T, mul_in, mul_out)
+            xt = _rows_take(sg, src, pos, T * B).reshape(T, B * d, mul_in)
+            yt = jnp.matmul(xt, wt).reshape(T * B, d, -1)
+            y = ins.path_weight * _rows_take(yt, pos, src, n)
+            outs[ins.i_out] = y if outs[ins.i_out] is None else outs[ins.i_out] + y
+        return outs
+    onehot = jax.nn.one_hot(slot, s_max, dtype=dtype)
+    for ins in lin.instructions:
+        name = f"w[{ins.i_in},{ins.i_out}] {lin.irreps_in[ins.i_in]},{lin.irreps_out[ins.i_out]}"
+        w = linear._get_weight(name).astype(dtype)                       # (n_species, mul_in, mul_out)
+        sg = segs[ins.i_in]                                              # (n, d, mul_in)
+        d, mul_in = sg.shape[1], sg.shape[2]
+        wp = w[present].reshape(s_max * mul_in, -1)
+        rows = (onehot[:, None, :, None] * sg[:, :, None, :]).reshape(n * d, s_max * mul_in)
+        y = ins.path_weight * (rows @ wp).reshape(n, d, -1)
+        outs[ins.i_out] = y if outs[ins.i_out] is None else outs[ins.i_out] + y
+    return outs
 
 
 
@@ -179,6 +572,227 @@ READOUT_TAP = None
 # the layer returns K rows).  Used by the LAMMPS halo export (owned atoms first, edges only for owned receivers:
 # the ghost rows of a layer output are overwritten by communication anyway).  Read at trace time; default off.
 NODE_LIMIT = None
+# Half-edge radial weights: (uidx, urep) or None. The radial weights depend on |r_ij| only (no species terms), so the edges
+# i<-j and j<-i share them: the radial MLP runs on the unique edges urep (n_unique,) and the fused kernel reads the row
+# uidx[e] of every edge e (no (n_edges, n_weights) array is made). Set while tracing by half_edge(uidx, urep).
+HALF_EDGE = None
+
+
+class half_edge:
+    def __init__(self, uidx, urep):
+        self.v = (uidx, urep)
+
+    def __enter__(self):
+        global HALF_EDGE, _UREP_ROWS, _PAIR_FIRST, _PAIR_ROWS2
+        self.prev, HALF_EDGE = HALF_EDGE, self.v
+        self.prev_rows, _UREP_ROWS = _UREP_ROWS, None
+        self.prev_pf, _PAIR_FIRST = _PAIR_FIRST, None
+        self.prev_r2, _PAIR_ROWS2 = _PAIR_ROWS2, None
+
+    def __exit__(self, *a):
+        global HALF_EDGE, _UREP_ROWS, _PAIR_FIRST, _PAIR_ROWS2
+        HALF_EDGE = self.prev
+        _UREP_ROWS = self.prev_rows
+        _PAIR_FIRST = self.prev_pf
+        _PAIR_ROWS2 = self.prev_r2
+
+
+# BAM_EDGE_TP_U_BWD=pfirst (impl_jax4 91): the shared radial rows renumbered "pair rows first", once per traced call
+# (cache: the uidx / urep / receivers objects of the last renumbering).  No host synchronisation, no sort: counts by
+# segment_sum, new row numbers by two cumulative sums.
+_PAIR_FIRST = None
+
+
+def _pair_first(uidx, urep, receivers, n_out: int):
+    """(uidx', urep', p_rows): the rows of the shared radial weights renumbered so that the rows written by exactly ONE
+    segment edge come last -- rows [0, P): two (or more) segment edges, or none (only padding / unsegmented edges);
+    rows [P, U): one.  A segment edge = a real edge (e < EDGE_REAL) with a receiver in [0, n_out) (the rule of
+    edge_tp.build_segments).  The _p backward kernel zeroes the rows [0, P) and accumulates there, and stores the rows
+    [P, U) directly: no memset of the whole dw, no per-edge dw array.  Row contents are only permuted."""
+    global _PAIR_FIRST
+    c = _PAIR_FIRST
+    if c is not None and c[0] is uidx and c[1] is urep and c[2] is receivers and c[3] == n_out:
+        return c[4]
+    i32 = jnp.int32
+    E, U = uidx.shape[0], urep.shape[0]
+    e = jnp.arange(E, dtype=i32)
+    er = E if EDGE_REAL is None else jnp.clip(jnp.asarray(EDGE_REAL, i32).reshape(()), 0, E)
+    r = receivers.astype(i32)
+    in_seg = (e < er) & (r >= 0) & (r < n_out)
+    ui = uidx.astype(i32)
+    cnt = jax.ops.segment_sum(in_seg.astype(i32), ui, num_segments=U)
+    single = cnt == 1
+    n_first = jnp.cumsum((~single).astype(i32))
+    n_single = jnp.cumsum(single.astype(i32))
+    P = n_first[-1]
+    new_row = jnp.where(single, P + n_single - 1, n_first - 1).astype(i32)       # old row -> new row (a permutation)
+    uidx2 = new_row[ui]
+    urep2 = jnp.zeros((U,), urep.dtype).at[new_row].set(urep, unique_indices=True)
+    out = (uidx2, urep2, P.reshape((1,)).astype(i32))
+    _PAIR_FIRST = (uidx, urep, receivers, n_out, out)
+    return out
+
+
+_PAIR_ROWS2 = None
+
+
+def _pair_rows2(uidx, urep, receivers, n_out: int):
+    """(r1, r2) [U] int32 for BAM_EDGE_TP_U_BWD=mixedg (impl_jax7): the segment edges of every shared radial row --
+    r1 = the smaller edge index (-1: the row has no segment edge), r2 = the other one (-1: one edge; -2: more than two,
+    which the gathered dX GEMM refuses by a device trap).  A segment edge = a real edge (e < EDGE_REAL) with a receiver
+    in [0, n_out) (build_segments); the dw rows of the other edges are zero, so leaving them out changes no sum.
+    Once per traced call (cache as _PAIR_FIRST); the rows are not renumbered."""
+    global _PAIR_ROWS2
+    c = _PAIR_ROWS2
+    if c is not None and c[0] is uidx and c[1] is urep and c[2] is receivers and c[3] == n_out:
+        return c[4]
+    i32 = jnp.int32
+    E, U = uidx.shape[0], urep.shape[0]
+    e = jnp.arange(E, dtype=i32)
+    er = E if EDGE_REAL is None else jnp.clip(jnp.asarray(EDGE_REAL, i32).reshape(()), 0, E)
+    r = receivers.astype(i32)
+    in_seg = (e < er) & (r >= 0) & (r < n_out)
+    ui = uidx.astype(i32)
+    cnt = jax.ops.segment_sum(in_seg.astype(i32), ui, num_segments=U)
+    lo = jax.ops.segment_min(jnp.where(in_seg, e, E), ui, num_segments=U)
+    hi = jax.ops.segment_max(jnp.where(in_seg, e, -1), ui, num_segments=U)
+    r1 = jnp.where(cnt >= 1, lo, -1).astype(i32)
+    r2 = jnp.where(cnt == 2, hi, jnp.where(cnt > 2, -2, -1)).astype(i32)
+    out = (r1, r2)
+    _PAIR_ROWS2 = (uidx, urep, receivers, n_out, out)
+    return out
+
+
+# BAM_EDGE_TP_U_BWD=split (impl_jax5 93): rows without a segment edge numbered first, and the two segment sets of the
+# backward (first segment edge of every row / the other segment edges), once per traced call (cache as _PAIR_FIRST).
+_PAIR_SPLIT = None
+
+
+def _pair_split(uidx, urep, receivers, n_out: int):
+    """(uidx', urep', (segs1, segs2, pp)) for the split backward of the csr edge kernels.
+    A segment edge = a real edge (e < EDGE_REAL) with a receiver in [0, n_out) (the rule of edge_tp.build_segments).
+    Rows: [0, Z) the rows no segment edge reads (only padding / unsegmented edges; the backward zeroes them), [Z, U) the
+    others in their old order (a stable partition: no sort).  segs1: the receiver segments of the FIRST segment edge
+    (smallest edge index) of every row -- pass 1 of the backward stores dw rows; segs2: the segments of all other
+    segment edges -- pass 2 adds by vector red (any number of edges per row).  pp = [Z, 0, U] (int32, device).
+    No host synchronisation; two more argsorts of the receivers per call (shared by the layers)."""
+    global _PAIR_SPLIT
+    c = _PAIR_SPLIT
+    if c is not None and c[0] is uidx and c[1] is urep and c[2] is receivers and c[3] == n_out:
+        return c[4]
+    from race_v2.kernels.edge_tp import build_segments
+    i32 = jnp.int32
+    E, U = uidx.shape[0], urep.shape[0]
+    e = jnp.arange(E, dtype=i32)
+    er = E if EDGE_REAL is None else jnp.clip(jnp.asarray(EDGE_REAL, i32).reshape(()), 0, E)
+    r = receivers.astype(i32)
+    in_seg = (e < er) & (r >= 0) & (r < n_out)
+    ui = uidx.astype(i32)
+    first_e = jax.ops.segment_min(jnp.where(in_seg, e, E), ui, num_segments=U)     # >= E: no segment edge
+    empty = first_e >= E
+    n_empty = jnp.cumsum(empty.astype(i32))
+    n_full = jnp.cumsum((~empty).astype(i32))
+    Z = n_empty[-1]
+    new_row = jnp.where(empty, n_empty - 1, Z + n_full - 1).astype(i32)           # old row -> new row (a permutation)
+    uidx2 = new_row[ui]
+    urep2 = jnp.zeros((U,), urep.dtype).at[new_row].set(urep, unique_indices=True)
+    is_first = in_seg & (first_e[ui] == e)
+    segs1 = build_segments(receivers, er, n_out, mask=is_first, count=False)
+    segs2 = build_segments(receivers, er, n_out, mask=in_seg & ~is_first, count=False)
+    pp = jnp.stack([Z, jnp.zeros((), i32), jnp.full((), U, i32)]).astype(i32)
+    out = (uidx2, urep2, (segs1, segs2, pp))
+    _PAIR_SPLIT = (uidx, urep, receivers, n_out, out)
+    return out
+
+
+# radial_basis[urep] of the current half_edge context: (radial_basis, urep, rows) of the last gather, reused while the layers
+# get the very same radial_basis and urep objects (one trace; a checkpointed / re-traced layer gets other objects and
+# gathers again).  BAM_RADIAL_HOIST=0: one gather per layer (reference).
+_UREP_ROWS = None
+
+
+def _urep_rows(radial_basis, urep):
+    import os
+    global _UREP_ROWS
+    if os.environ.get("BAM_RADIAL_HOIST", "1") == "0":
+        return radial_basis[urep]
+    c = _UREP_ROWS
+    if c is not None and c[0] is radial_basis and c[1] is urep:
+        return c[2]
+    rows = radial_basis[urep]
+    _UREP_ROWS = (radial_basis, urep, rows)
+    return rows
+
+
+# Edge tensor-product kernel (environment BAM_EDGE_TP, read at trace time): "cue" (default, cuEquivariance uniform_1d) or
+# "csr" (race_v2.kernels.edge_tp: receiver-run CSR kernels, first derivatives only -> inference; training refuses it).
+# csr needs the receiver segments of the edge list: RACE._prelude builds them ONCE per call (a stable sort, no host sync)
+# and every layer's aggregation uses them through EDGE_SEGS (set while tracing by edge_segments(segs)); a caller that
+# already has them (the staged LAMMPS layer functions: built by the prelude function, passed in) sets EDGE_SEGS itself.
+# EDGE_REAL (edge_real(e_real)): number of real edges, padding edges e >= e_real are left out (the export contract);
+# None = every edge counts (plain model calls; the r = 0 padding edges carry zero messages, as with cue).
+EDGE_SEGS = None
+EDGE_REAL = None
+
+
+def _edge_tp_method() -> str:
+    from race_v2.kernels.edge_tp import method
+    return method()
+
+
+_WARNED = set()
+
+
+def edge_tp_csr_blocker(model) -> Optional[str]:
+    """Why BAM_EDGE_TP=csr cannot take effect for this model (None: it can).  The csr kernels replace the cue
+    uniform_1d edge aggregation only: edge chunks (BAM_EDGE_CHUNKS > 1, per-chunk cue calls) and layers without the cue
+    tensor-product backend keep their own code.  RACE._edge_segments warns once and runs without the kernel; the LAMMPS
+    export (race_v2.export.lammps) refuses with this reason."""
+    if _edge_chunks() > 1:
+        return (f"BAM_EDGE_CHUNKS={_edge_chunks()} > 1: edge chunks keep cue uniform_1d per chunk (the csr kernels have "
+                "no per-chunk segments)")
+    backends = sorted({str(getattr(l, "tp_backend", None)) for l in getattr(model, "layers", ())})
+    if "cue" not in backends:
+        return (f"tp_backend {', '.join(backends) or 'none'} (no layer with the cue backend): the csr kernels replace the "
+                "cue uniform_1d edge kernel only (export with --backend cue)")
+    return None
+
+
+def _warn_once(key, msg):
+    if key not in _WARNED:
+        _WARNED.add(key)
+        import warnings
+        warnings.warn(msg, RuntimeWarning, stacklevel=3)
+
+
+class edge_segments:
+    """``with edge_segments(segs): ...`` sets EDGE_SEGS (race_v2.kernels.edge_tp.Segments or None) while tracing."""
+
+    def __init__(self, segs):
+        self.v = segs
+
+    def __enter__(self):
+        global EDGE_SEGS
+        self.prev, EDGE_SEGS = EDGE_SEGS, self.v
+
+    def __exit__(self, *a):
+        global EDGE_SEGS
+        EDGE_SEGS = self.prev
+
+
+class edge_real:
+    """``with edge_real(e_real): ...`` sets EDGE_REAL (int32 scalar: edges e_real.. are padding) while tracing."""
+
+    def __init__(self, e_real):
+        self.v = e_real
+
+    def __enter__(self):
+        global EDGE_REAL
+        self.prev, EDGE_REAL = EDGE_REAL, self.v
+
+    def __exit__(self, *a):
+        global EDGE_REAL
+        EDGE_REAL = self.prev
 
 
 class node_limit:
@@ -198,11 +812,24 @@ class node_limit:
         return False
 
 
+def _halo_seg() -> bool:
+    """BAM_HALO_SEG (read at trace time; impl_jax6 95, default 1): with NODE_LIMIT (halo export, owned rows first) and
+    BAM_NODE_LAYOUT=kernel, cutting rows (_rows), the halo exchange of the layer inputs and the zero padding back to all
+    rows keep the kernel-layout segment tags (the same rows of the same numbers: row selection and the row-wise halo
+    exchange commute with the per-row column order).  0: the impl_jax5 behaviour (tags lost there, e3nn fallbacks)."""
+    import os
+    return os.environ.get("BAM_HALO_SEG", "1") != "0"
+
+
 def _rows(x, k):
-    """First k rows of an IrrepsArray (dense) or array; None stays None."""
+    """First k rows of an IrrepsArray (dense) or array; None stays None.  A kernel-layout tagged IrrepsArray
+    (BAM_NODE_LAYOUT=kernel, BAM_HALO_SEG=1) stays tagged: its segments cut to k rows."""
     if x is None or k is None:
         return x
     if isinstance(x, e3nn.IrrepsArray):
+        segs = _seg_get(x) if _halo_seg() else None
+        if segs is not None:
+            return _tagged_from_segments(x.irreps, [sg[:k] for sg in segs])
         x = _dense(x)
         return e3nn.IrrepsArray(x.irreps, x.array[:k])
     return x[:k]
@@ -218,6 +845,231 @@ def _remat_layers() -> bool:
     """Environment BAM_REMAT_LAYERS=1: rematerialise every interaction layer (read at trace time)."""
     import os
     return os.environ.get("BAM_REMAT_LAYERS", "0") == "1"
+
+
+def _share_layer0() -> bool:
+    """Environment BAM_SHARE_LAYER0 (default 1, read at trace time): x_mode "basis" -- the atomic basis A_i of _prelude IS
+    the edge aggregation of layer 0 (same layer, same inputs), so layer 0 reuses it instead of aggregating again.  XLA
+    merged the two forward kernels already, but not their backward passes (two cotangents): with one aggregation the
+    cotangents are summed first and the edge-kernel / radial-MLP backward of layer 0 runs once.  Same function, so the
+    same numbers up to rounding.  0: the previous code (two aggregations)."""
+    import os
+    return os.environ.get("BAM_SHARE_LAYER0", "1") != "0"
+
+
+def _edge_chunks() -> int:
+    """Environment BAM_EDGE_CHUNKS=K (read at trace time, tp_backend cue): the edges of every aggregation are processed
+    in K equal chunks (lax.scan), each chunk recomputed in the backward pass (jax.checkpoint), so the per-edge radial
+    weights (n_edges x n_weights, the largest array of a layer) exist for one chunk at a time.  0 / 1: off."""
+    import os
+    return int(os.environ.get("BAM_EDGE_CHUNKS", "0") or 0)
+
+
+def _halo_ffi() -> bool:
+    """Environment BAM_HALO_FFI=1 (read at trace time): domain-decomposed MD with halo exchange INSIDE the compiled
+    program.  Before every layer i >= 1 the node features go through the FFI call `dsmd_halo_forward` (the MD
+    program overwrites the ghost rows with their owners' rows, on the device); its VJP is `dsmd_halo_reverse` (ghost
+    cotangents added to the owners, ghost rows zeroed).  The ghost layer is then one cutoff deep and the graph has
+    edges onto owned receivers only, yet the whole model stays one XLA program (no per-layer functions)."""
+    import os
+    return os.environ.get("BAM_HALO_FFI", "0") == "1"
+
+
+def _halo_exchange(x: jax.Array) -> jax.Array:
+    """x (n_nodes, F), rows = owned atoms, ghosts, padding.  The MD program knows the row counts of the step."""
+    @jax.custom_vjp
+    def f(a):
+        return jax.ffi.ffi_call("dsmd_halo_forward", jax.ShapeDtypeStruct(a.shape, a.dtype), has_side_effect=True)(a)
+
+    def fwd(a):
+        return f(a), None
+
+    def bwd(_, ct):
+        return (jax.ffi.ffi_call("dsmd_halo_reverse", jax.ShapeDtypeStruct(ct.shape, ct.dtype), has_side_effect=True)(ct),)
+    f.defvjp(fwd, bwd)
+    return f(x)
+
+
+def _radial_matmul_precision():
+    """Environment BAM_RADIAL_MATMUL_PRECISION (read at trace time): jax.default_matmul_precision of the radial MLP
+    only, e.g. 'default' (TF32 on GPUs that have it) while the rest of the model is traced with 'highest'.
+    The radial MLP holds the largest matrix products of a layer (n_edges x hidden x n_weights)."""
+    import os
+    return os.environ.get("BAM_RADIAL_MATMUL_PRECISION") or None
+
+
+# impl_jax3 (90_*) radial-MLP knobs (race_v2.kernels.radial_mlp): (a) BAM_RADIAL_W1_MERGE, (b) BAM_RADIAL_HIDDEN=fused,
+# (c) BAM_RADIAL_DX=lt.  All off = the J5 code (vmap of the MLP).  (b) and (c) only with the csr edge kernels (inference).
+# _W1_MERGE (radial_merge context, set by RACE.node_energies while tracing): (radial MLPs of the layers, cache
+# {id(x): (x, [z_0 of every MLP])}): the first layers of all radial MLPs applied to the SAME input array x (the shared rows
+# of HALF_EDGE, or the unscaled radial basis) as one GEMM; a layer whose input is another array computes its own.
+_W1_MERGE = None
+
+
+class radial_merge:
+    def __init__(self, mlps):
+        self.v = None if mlps is None else (tuple(mlps), {})
+
+    def __enter__(self):
+        global _W1_MERGE
+        self.prev, _W1_MERGE = _W1_MERGE, self.v
+
+    def __exit__(self, *a):
+        global _W1_MERGE
+        _W1_MERGE = self.prev
+
+
+def _scaled_rows(x, scale):
+    """x * radial_scale; inside a radial_merge context the same (x, scale) gives the same array object (the layers share
+    their radial_scale), so that the merged first GEMM sees one input.  Outside: x * scale as before (J5)."""
+    c = _W1_MERGE
+    if c is None:
+        return x * jnp.asarray(scale, dtype=x.dtype)[None, :]
+    key = ("scaled", id(x), tuple(scale))
+    hit = c[1].get(key)
+    if hit is None or hit[0] is not x:
+        hit = (x, x * jnp.asarray(scale, dtype=x.dtype)[None, :])
+        c[1][key] = hit
+    return hit[1]
+
+
+def _radial_knobs():
+    """(merge mode, fused hidden, lt dx) read at trace time; (b) / (c) need the csr edge kernels."""
+    from race_v2.kernels import radial_mlp as RM
+    csr = _edge_tp_method() == "csr"
+    h = RM.hidden_mode()
+    # (c): the last layer as radial_mlp.last_layer_lt: lt / sg dx (BAM_RADIAL_DX), sg forward (BAM_RADIAL_LAST, impl_jax7)
+    return (RM.merge_mode(), (csr and h != "xla") and (2 if h == "fused2" else 1),
+            csr and (RM.dx_mode() in ("lt", "sg") or RM.last_mode() == "sg"))
+
+
+def _mlp_split(radial_mlp):
+    """(hidden DenseLinear layers, last DenseLinear, activation) of a bias-free-last-layer blocks.MLP, else None."""
+    layers = getattr(radial_mlp, "layers", None)
+    act = getattr(radial_mlp, "activation", None)
+    if layers is None or act is None or len(layers) < 2:
+        return None
+    layers = list(layers)
+    last = layers[-1]
+    if getattr(last, "use_bias", True) or not hasattr(last, "weights"):
+        return None
+    if not all(hasattr(l, "weights") for l in layers[:-1]):
+        return None
+    return layers[:-1], last, act
+
+
+def _merged_first(x, ws, mode):
+    """[x @ w for w in ws] as ONE GEMM x @ [w_0 | w_1 | ...] (the same products per output column).  mode "1": split, the
+    backward by autodiff (one GEMM over the concatenated cotangents); "2": custom_vjp, backward sum_l g_l @ w_l^T."""
+    sizes = [int(w.shape[1]) for w in ws]
+    if mode == "1":
+        z = jnp.dot(x, jnp.concatenate(ws, axis=1))
+        return list(jax.lax.split(z, sizes, axis=1))
+
+    @jax.custom_vjp
+    def f(x_, *ws_):
+        z = jnp.dot(x_, jnp.concatenate(ws_, axis=1))
+        return tuple(jax.lax.split(z, sizes, axis=1))
+
+    def f_fwd(x_, *ws_):
+        return f(x_, *ws_), (x_, ws_)
+
+    def f_bwd(res, gs):
+        x_, ws_ = res
+        dx = None
+        for g, w in zip(gs, ws_):
+            t = jnp.dot(g, w.T)
+            dx = t if dx is None else dx + t
+        return (dx,) + tuple(jnp.dot(x_.T, g) for g in gs)       # weight terms: dead code for forces
+    f.defvjp(f_fwd, f_bwd)
+    return list(f(x, *ws))
+
+
+def _first_layer(radial_mlp, first, x, mode):
+    """z_0 = first(x) (the MLP's first DenseLinear), from the merged GEMM of all radial MLPs of the radial_merge context
+    when this MLP is one of them and x is the array they share."""
+    c = _W1_MERGE
+    if mode == "0" or c is None or first.use_bias:
+        return first(x)
+    mlps, cache = c
+    idx = [i for i, m in enumerate(mlps) if m is radial_mlp]
+    if not idx:
+        return first(x)
+    hit = cache.get(id(x))
+    if hit is None or hit[0] is not x:
+        ws = [m.layers[0].weights[...].astype(x.dtype) for m in mlps]
+        if any(w.shape[0] != x.shape[1] or getattr(m.layers[0], "use_bias", False) for w, m in zip(ws, mlps)):
+            return first(x)
+        from race_v2.kernels.radial_mlp import STATS as RS
+        RS["merge_calls"] += 1
+        hit = (x, _merged_first(x, ws, mode))
+        cache[id(x)] = hit
+    return hit[1][idx[0]]
+
+
+def _hidden_rows(radial_mlp, x, parts, knobs):
+    """the hidden part of the radial MLP on the rows x [rows, n_in] without vmap (same products as the vmap of
+    MLP.__call__): fused kernel (b) or jnp with the merged first GEMM (a)."""
+    hidden, _last, act = parts
+    mode, fused, _lt = knobs
+    ws = [l.weights[...] for l in hidden]
+    if fused and act is jax.nn.silu and not any(l.use_bias for l in hidden) and x.shape[1] % 4 == 0 \
+            and x.shape[1] <= (32 if fused == 2 else 64) and 1 <= len(hidden) <= 4 and all(w.shape[1] == 64 for w in ws) \
+            and all(w.shape[0] == 64 for w in ws[1:]) and jnp.dtype(x.dtype) in (jnp.float32, jnp.float64):
+        from race_v2.kernels.radial_mlp import hidden_fused
+        return hidden_fused(x, [w.astype(x.dtype) for w in ws], version=fused)
+    z = _first_layer(radial_mlp, hidden[0], x, mode)
+    x = act(z)
+    for layer in hidden[1:]:
+        x = act(layer(x))
+    return x
+
+
+def _radial_weights(radial_mlp, radial_basis):
+    prec = _radial_matmul_precision()
+    knobs = _radial_knobs()
+    parts = _mlp_split(radial_mlp) if knobs != ("0", False, False) else None
+    if parts is not None and (prec is None or not knobs[1]):
+        with (jax.default_matmul_precision(prec) if prec else contextlib.nullcontext()):
+            h = _hidden_rows(radial_mlp, radial_basis, parts, knobs)
+            w_last = parts[1].weights[...]
+            if knobs[2]:
+                from race_v2.kernels.radial_mlp import last_layer_lt
+                return last_layer_lt(h, w_last, prec)
+            return jnp.dot(h, w_last)
+    if prec is None:
+        return jax.vmap(radial_mlp)(radial_basis)
+    with jax.default_matmul_precision(prec):
+        return jax.vmap(radial_mlp)(radial_basis)
+
+
+def _radial_hidden_last(radial_mlp, radial_basis):
+    """The radial MLP split before its last layer: (h = activation of the last hidden layer, rows of radial_basis;
+    w_last [hidden, n_weights]; precision) with _radial_weights == h @ w_last (the same ops: MLP.__call__ applies
+    layer, activation for every layer but the last; DenseLinear = jnp.dot (+ bias)).  None when the last layer has a
+    bias or the MLP is not a blocks.MLP of DenseLinear (then the caller keeps _radial_weights)."""
+    layers = getattr(radial_mlp, "layers", None)
+    act = getattr(radial_mlp, "activation", None)
+    if layers is None or act is None or len(layers) < 2:
+        return None
+    last = layers[-1]
+    if getattr(last, "use_bias", True) or not hasattr(last, "weights"):
+        return None
+    prec = _radial_matmul_precision()
+    knobs = _radial_knobs()
+    parts = _mlp_split(radial_mlp) if knobs[:2] != ("0", False) else None
+    if parts is not None and (prec is None or not knobs[1]):
+        with (jax.default_matmul_precision(prec) if prec else contextlib.nullcontext()):
+            h = _hidden_rows(radial_mlp, radial_basis, parts, knobs)
+        return h, last.weights[...], prec
+
+    def hidden(x):
+        for layer in list(layers)[:-1]:
+            x = act(layer(x))
+        return x
+    with (jax.default_matmul_precision(prec) if prec else contextlib.nullcontext()):
+        h = jax.vmap(hidden)(radial_basis)
+    return h, last.weights[...], prec
 
 
 def _rms_normalize(x: e3nn.IrrepsArray, eps: float = 1e-6) -> e3nn.IrrepsArray:
@@ -919,8 +1771,10 @@ class RACEConvolution(nnx.Module):
         receivers: jax.Array,
         edge_scale: Optional[jax.Array] = None,
         species_pair: Optional[Tuple[jax.Array, jax.Array]] = None,
+        raw: bool = False,
     ) -> e3nn.IrrepsArray:
-        """Aggregated message  m_i = (1/norm) sum_j R(r_ij) (x) [W_1 n(h_j) (x) Y(r_ij)]  (before the
+        """raw (fused cue kernel, no edge chunks): returns (irreps, array in the kernel layout) instead.
+        Aggregated message  m_i = (1/norm) sum_j R(r_ij) (x) [W_1 n(h_j) (x) Y(r_ij)]  (before the
         x product).  n = separated layer norm and norm = sqrt(avg_n_neighbors) for
         message_norm="layer" (original); n = identity and norm = avg_n_neighbors for "avg".
         With the layer-0 input (species embedding) this is the atomic basis A_i (x_mode="basis")."""
@@ -931,8 +1785,9 @@ class RACEConvolution(nnx.Module):
         else:
             features_norm = features
             norm = self.avg_n_neighbors
+        radial_basis_in = radial_basis                     # before radial_scale (HALF_EDGE: scaled after the row gather)
         if self.radial_scale is not None:
-            radial_basis = radial_basis * jnp.asarray(self.radial_scale, dtype=radial_basis.dtype)[None, :]
+            radial_basis = _scaled_rows(radial_basis, self.radial_scale)
         if self.radial_species_mix is not None:
             # species_pair = (species of the receiver i, species of the sender j) per edge
             if species_pair is None:
@@ -941,10 +1796,100 @@ class RACEConvolution(nnx.Module):
             w = self.radial_mix[...].astype(radial_basis.dtype)
             w_e = w[sp_j] if self.radial_species_mix == "neighbor" else w[sp_i, sp_j]     # (n_edges, n_r, n_r)
             radial_basis = jnp.einsum("en,enm->em", radial_basis, w_e)
-        radial_message = jax.vmap(self.radial_mlp)(radial_basis)
+        n_chunks = _edge_chunks()
+        if self.tp_backend == "cue" and n_chunks > 1:
+            # edges in chunks: radial MLP -> fused kernel -> sum, one chunk at a time (forward and backward)
+            node_in = self.linear_1(features_norm)
+            n_e = radial_basis.shape[0]
+            c = -(-n_e // n_chunks)
+            pad = c * n_chunks - n_e
+            out_irreps = e3nn.Irreps(str(_cue_descriptor(node_in.irreps, sh.irreps, self.msg_tp_irreps).outputs[0].irreps))
+
+            def chunked(a, fill=0):
+                a = jnp.pad(a, [(0, pad)] + [(0, 0)] * (a.ndim - 1), constant_values=fill)
+                return a.reshape((n_chunks, c) + a.shape[1:])
+            scale = jnp.ones((n_e,), radial_basis.dtype) if edge_scale is None else edge_scale.astype(radial_basis.dtype)
+            xs = (chunked(radial_basis), chunked(sh.array), chunked(senders), chunked(receivers), chunked(scale))   # padding: scale 0
+            radial_mlp, in_irreps, sh_irreps, tp_irreps = self.radial_mlp, node_in.irreps, sh.irreps, self.msg_tp_irreps
+
+            @jax.checkpoint
+            def one_chunk(x_nodes, rb_c, sh_c, snd_c, rcv_c, scale_c):
+                w = _radial_weights(radial_mlp, rb_c) * scale_c[:, None]
+                # edge chunks keep cue (BAM_EDGE_TP=csr has no per-chunk segments; chunks are a memory option)
+                return cue_edge_tensor_product(in_irreps, sh_irreps, tp_irreps, x_nodes, sh_c, w, snd_c, rcv_c,
+                                               method="uniform_1d").array
+
+            def step(acc, x):
+                return acc + one_chunk(node_in.array, *x), None
+            acc0 = jnp.zeros((features.shape[0], out_irreps.dim), node_in.array.dtype)
+            acc, _ = jax.lax.scan(step, acc0, xs)
+            return e3nn.IrrepsArray(out_irreps, acc) / norm
+        if HALF_EDGE is not None and self.tp_backend == "cue":
+            # exact only when the two edges of a row have the same radial input: i <- j and j <- i of ONE species (the shell
+            # channels depend on the ordered species pair). The caller builds the rows accordingly.
+            if self.radial_species_mix is not None:
+                raise NotImplementedError("HALF_EDGE with radial_species_mix")
+            uidx, urep = HALF_EDGE
+            p_rows = None
+            u_mode = None
+            if _edge_tp_method() == "csr":
+                from race_v2.kernels.edge_tp import u_bwd_for as _u_bwd_for
+                u_mode = _u_bwd_for(urep.shape[0], uidx.shape[0])   # BAM_EDGE_TP_U_BWD ('auto': by the shared rows / edges)
+                if u_mode == "pfirst":
+                    # BAM_EDGE_TP_U_BWD=pfirst: the rows renumbered pair-first (once per call; every use below sees
+                    # the renumbered rows, a pure permutation of the rows)
+                    uidx, urep, p_rows = _pair_first(uidx, urep, receivers, features.shape[0])
+                elif u_mode == "split":
+                    # BAM_EDGE_TP_U_BWD=split (impl_jax5 93): rows without a segment edge first, two segment sets
+                    uidx, urep, p_rows = _pair_split(uidx, urep, receivers, features.shape[0])
+                elif u_mode == "mixedg":
+                    # BAM_EDGE_TP_U_BWD=mixedg (impl_jax7): the segment edges of every row, for the gathered dX GEMM
+                    p_rows = ("gather",) + _pair_rows2(uidx, urep, receivers, features.shape[0])
+                elif u_mode == "sor":
+                    p_rows = ("sor",)                     # BAM_EDGE_TP_U_BWD=sor (impl_jax7): store-or-red backward
+            # the radial input rows of the unique edges: gathered ONCE per call from the unscaled radial basis and shared
+            # by the layers (BAM_RADIAL_HOIST=1, default, 87 D), the layer's radial_scale applied to the [U, n_r] rows
+            # (the same numbers: a per-column scale commutes with the row gather); the backward then sums the layers'
+            # [U, n_r] cotangents and scatters once instead of once per layer
+            rb_u = _urep_rows(radial_basis_in, urep)
+            if self.radial_scale is not None:
+                rb_u = _scaled_rows(rb_u, self.radial_scale)
+            rl = None
+            if edge_scale is None and _edge_tp_method() == "csr":
+                if u_mode in ("mixed", "pfirst", "split", "mixedg", "sor"):
+                    # BAM_EDGE_TP_U_BWD=mixed (default): the last radial layer inside the kernel op (mixed backward);
+                    # pfirst: the same op with the pair-rows-first backward (dw on the U rows)
+                    rl = _radial_hidden_last(self.radial_mlp, rb_u)
+                    if rl is not None and p_rows is not None:
+                        rl = rl + (p_rows,)
+            w_u = None
+            if rl is None:
+                w_u = _radial_weights(self.radial_mlp, rb_u)
+                if edge_scale is not None:
+                    w_u = w_u * edge_scale[urep][:, None]
+            if raw:
+                in_irreps, in_arr, xk = self._node_in(features_norm)
+                out_irreps, out = cue_edge_tensor_product(
+                    in_irreps, sh.irreps, self.msg_tp_irreps,
+                    in_arr, sh.array, w_u, senders, receivers, weight_index=uidx, raw=True, radial_last=rl,
+                    x_kernel=xk, out_scale=_static_inverse(norm))
+                return out_irreps, (out if isinstance(out, tuple) else out / norm)
+            node_in = self.linear_1(features_norm)
+            return cue_edge_tensor_product(
+                node_in.irreps, sh.irreps, self.msg_tp_irreps,
+                node_in.array, sh.array, w_u, senders, receivers, weight_index=uidx, radial_last=rl,
+            ) / norm
+        radial_message = _radial_weights(self.radial_mlp, radial_basis)
         if edge_scale is not None:
             radial_message = radial_message * edge_scale[:, None]
         if self.tp_backend == "cue":
+            if raw:
+                in_irreps, in_arr, xk = self._node_in(features_norm)
+                out_irreps, out = cue_edge_tensor_product(
+                    in_irreps, sh.irreps, self.msg_tp_irreps,
+                    in_arr, sh.array, radial_message, senders, receivers, raw=True,
+                    x_kernel=xk, out_scale=_static_inverse(norm))
+                return out_irreps, (out if isinstance(out, tuple) else out / norm)
             node_in = self.linear_1(features_norm)
             messages_agg = cue_edge_tensor_product(
                 node_in.irreps, sh.irreps, self.msg_tp_irreps,
@@ -958,6 +1903,115 @@ class RACEConvolution(nnx.Module):
                 messages, dst=receivers, output_size=features.shape[0]
             ) / norm
         return messages_agg
+
+    def _node_in(self, features_norm):
+        """linear_1 for the raw (kernel-layout) aggregation -> (irreps, array, array is in the kernel layout).  Tagged
+        features (BAM_NODE_LAYOUT=kernel): the product on their segments, written straight in the kernel layout (no
+        e3nn -> kernel conversion of the input, none of the output); else the e3nn Linear (J5)."""
+        segs = _seg_get(features_norm)
+        if segs is not None:
+            ys = _vanilla_on_segments(self.linear_1, segs, [ir for _, ir in features_norm.irreps])
+            if ys is not None and all(y is not None for y in ys):
+                n = ys[0].shape[0]
+                return self.linear_1.irreps_out, jnp.concatenate([y.reshape(n, -1) for y in ys], axis=-1), True
+        node_in = self.linear_1(features_norm)
+        return node_in.irreps, node_in.array, False
+
+    def uses_fast_path(self) -> bool:
+        """True when __call__ takes the fast node path (_delta_fast; its aggregation is the raw kernel-layout array)."""
+        return (_node_fast() and self.tp_backend == "cue" and self.x_equivariant and self.update == "bilinear"
+                and not self.sym_contraction and self.in_layer_order != 2 and _edge_chunks() <= 1)
+
+    def _delta_fast(self, features, x_feats, species, sh, radial_basis, senders, receivers, edge_scale, prev_features,
+                    drop_scale, messages_agg=None):
+        """The layer from the edge kernel to the scaled increment delta (x_mode basis, update bilinear, cue kernel) with
+        the big arrays kept in the kernel layout (see _node_fast).  The same numbers as the reference branch of
+        __call__ up to rounding.  -> (delta, features, species, prev_features, drop_scale) (rows cut to NODE_LIMIT).
+        messages_agg: aggregate(..., raw=True) of these inputs, computed by the caller (all rows), or None."""
+        import cuequivariance_jax as cuex
+        if messages_agg is None:
+            tp_irreps, m_raw = self.aggregate(features, sh, radial_basis, senders, receivers, edge_scale,
+                                              species_pair=(species[receivers], species[senders]), raw=True)
+        else:
+            tp_irreps, m_raw = messages_agg
+        blocks_in = isinstance(m_raw, tuple)          # BAM_EDGE_TP_OUT=lsplit: one array per output degree
+        if NODE_LIMIT is not None:
+            k = NODE_LIMIT
+            m_raw = tuple(b[:k] for b in m_raw) if blocks_in else m_raw[:k]
+            features, species = _rows(features, k), species[:k]
+            prev_features, drop_scale = _rows(prev_features, k), _rows(drop_scale, k)
+        n = m_raw[0].shape[0] if blocks_in else m_raw.shape[0]
+        dtype = m_raw[0].dtype if blocks_in else m_raw.dtype
+        out_irreps = self.output_irreps
+        irreps_1 = self.x_irreps_1
+        # impl_jax4 91 (BAM_NODE_PROD=ffi): the two node products by the node_tp kernels (operands / results in the
+        # layout of the matrix products around them); layer 0 (x zero above 0e ... any irreps) included
+        ffi_prod = (_j4("BAM_NODE_PROD") == "ffi" and [ir for _, ir in out_irreps] == [ir for _, ir in irreps_1]
+                    and [ir for _, ir in self.bl_irreps_1] == [ir for _, ir in irreps_1]
+                    and jnp.dtype(dtype) in (jnp.dtype(jnp.float32), jnp.dtype(jnp.float64)))
+        # m = linear_m(aggregated message): straight from the kernel's output
+        if blocks_in:
+            blk_irs = []
+            for _, ir in tp_irreps:
+                if ir not in blk_irs:
+                    blk_irs.append(ir)
+            m = _linear_on_blocks(self.linear_m, list(m_raw), blk_irs, tp_irreps[0].mul, "block")
+        else:
+            segs, seg_irs = _segments(tp_irreps, m_raw)
+            m = _linear_on_segments(self.linear_m, segs, seg_irs, tp_irreps[0].mul, "block")
+        # m (x) x, channelwise, every CG path
+        mul = self.x_mul
+        x_segs = _seg_get(x_feats)
+        if x_segs is None:
+            x_segs = _to_segments(x_feats)
+        if ffi_prod:
+            from race_v2.kernels import node_tp as NTP
+            irs_1 = [ir for _, ir in irreps_1]
+            prod = NTP.node_product(irreps_1, list(m), list(x_segs))
+            delta = _linear_on_blocks(self.linear_2, list(prod), irs_1, mul, "channel")
+        else:
+            # one polynomial on the kernel layout (J5)
+            poly, p_irs = _cue_node_product(irreps_1, mul)
+            a = jnp.concatenate([sg.reshape(n, -1) for sg in m], axis=-1)
+            b = jnp.concatenate([sg.reshape(n, -1) for sg in x_segs], axis=-1)
+            [prod] = cuex.segmented_polynomial(poly, [a, b], [jax.ShapeDtypeStruct((n, poly.outputs[0].size), dtype)],
+                                               method="uniform_1d")
+            p_segs = [b.reshape(n, ir.dim, mul) for b, ir in zip(_split_cols(prod, [ir.dim * mul for ir in p_irs]), p_irs)]
+            delta = _linear_on_segments(self.linear_2, p_segs, p_irs, mul, "channel")
+        f_segs = _seg_get(features)                   # BAM_NODE_LAYOUT=kernel: the layer input as segments
+        skip = None
+        if f_segs is not None:
+            skip = _indexed_on_segments(self.skip, species, f_segs, [ir for _, ir in features.irreps])
+            if skip is not None:
+                skip = [jnp.zeros_like(d) if sk is None else sk for d, sk in zip(delta, skip)]
+        if skip is None:
+            skip = _to_segments(self.skip(species, features))
+        delta = [d + sk for d, sk in zip(delta, skip)]
+        # bilinear update: z + bl_gain * linear_bl(a (x) b), a / b the two channel halves of the RMS-normalised z
+        h = self.bl_mul // 2
+        total = sum(d.shape[1] * d.shape[2] for d in delta)
+        rms = jax.lax.rsqrt(sum(jnp.sum(d * d, axis=(1, 2)) for d in delta) / total + 1e-6)[:, None, None]
+        if ffi_prod and all(d.shape[2] == 2 * h for d in delta):
+            # the halves of the normalised z read in place (no split copies; the backward writes da | db into one array)
+            q = NTP.node_product_halves(self.bl_irreps_1, [d * rms for d in delta])
+            bl = _linear_on_blocks(self.linear_bl, list(q), [ir for _, ir in self.bl_irreps_1], h, "channel")
+        else:
+            za = jnp.concatenate([(d[:, :, :h] * rms).reshape(n, -1) for d in delta], axis=-1)
+            zb = jnp.concatenate([(d[:, :, h:] * rms).reshape(n, -1) for d in delta], axis=-1)
+            poly_b, b_irs = _cue_node_product(self.bl_irreps_1, h)
+            [q] = cuex.segmented_polynomial(poly_b, [za, zb], [jax.ShapeDtypeStruct((n, poly_b.outputs[0].size), dtype)],
+                                            method="uniform_1d")
+            q_segs = [b.reshape(n, ir.dim, h) for b, ir in zip(_split_cols(q, [ir.dim * h for ir in b_irs]), b_irs)]
+            bl = _linear_on_segments(self.linear_bl, q_segs, b_irs, h, "channel")
+        gain = self.bl_gain[...].astype(dtype)
+        delta = [d + gain * t for d, t in zip(delta, bl)]
+        if self.gamma is not None:
+            g, off, scaled = self.gamma[...].astype(dtype), 0, []
+            for d, (mul_o, _) in zip(delta, out_irreps):
+                scaled.append(d * g[off:off + mul_o][None, None, :])
+                off += mul_o
+            delta = scaled
+        return _tagged_from_segments(out_irreps, delta), features, species, prev_features, drop_scale
 
     def sym_term(self, messages_agg: e3nn.IrrepsArray, species: jax.Array) -> e3nn.IrrepsArray:
         """Symmetric-contraction increment  Linear( sum_nu W_nu^{Z_i} . (Linear A_i)^{(x) nu} ),
@@ -981,75 +2035,87 @@ class RACEConvolution(nnx.Module):
         edge_scale: Optional[jax.Array] = None,
         drop_scale: Optional[jax.Array] = None,
         prev_features: Optional[e3nn.IrrepsArray] = None,
+        messages_agg=None,
     ) -> Tuple[e3nn.IrrepsArray, e3nn.IrrepsArray]:
         """edge_scale: optional (n_edges,) multiplier of the radial weights (per-stratum
         cutoff envelope); drop_scale: optional (n_nodes,) stochastic-depth factor applied to
-        the increment that enters the residual stream (0 = stratum dropped)."""
-        messages_agg = self.aggregate(features, sh, radial_basis, senders, receivers, edge_scale,
-                                      species_pair=(species[receivers], species[senders]))
-        if NODE_LIMIT is not None:
-            # node-wise part for the first NODE_LIMIT rows only (receivers must all be < NODE_LIMIT)
-            k = NODE_LIMIT
-            messages_agg, features, species = _rows(messages_agg, k), _rows(features, k), species[:k]
-            prev_features, drop_scale = _rows(prev_features, k), _rows(drop_scale, k)
-        if not self.x_equivariant:
-            # x_feats is 1x0e: the tensor product with it is a plain scaling
-            if self.tp_backend == "cue":
-                messages_agg = messages_agg * x_feats.array
-            else:
-                messages_agg = e3nn.tensor_product(messages_agg, x_feats, filter_ir_out=self.msg_irreps)
-        sq_term = None
+        the increment that enters the residual stream (0 = stratum dropped).
+        messages_agg: self.aggregate(...) of exactly these inputs (all rows), computed by the caller (RACE._prelude
+        shares layer 0's with the atomic basis), or None: raw (irreps, array) on the fast path (uses_fast_path()),
+        else the IrrepsArray."""
+        fast = self.uses_fast_path()
         sym_energy = None
-        if self.sym_contraction and self.sym_target == "readout":
-            b = self.sym_term(messages_agg, species)
-            sym_energy = e3nn.gate(self.readout_sym1(b), even_act=jax.nn.silu, odd_act=jnp.tanh,
-                                   even_gate_act=jax.nn.silu)
-            sym_energy = self.readout_sym(sym_energy)
-        elif self.sym_contraction:
-            sq_term = self.sym_term(messages_agg, species)
-        elif self.in_layer_order == 2:
-            # channelwise symmetric square of the aggregated message (same channel->batch trick
-            # as the equivariant x product); antisymmetric paths of m (x) m vanish identically
-            m1 = _dense(self.linear_sq_in(messages_agg)).mul_to_axis(self.sq_mul)
-            sq = e3nn.tensor_product(m1, m1, filter_ir_out=self.sq_irreps_1).axis_to_mul()
-            sq_term = self.linear_sq(sq)
-        if self.x_equivariant:
-            # Recursive ACE product at the receiving node:  m_i (x) x_i, channelwise.
-            # Channel -> batch axis so that e3nn's (multiplicity-1) tensor product
-            # keeps every CG path  (l1, l2) -> l3 in output_irreps.
-            # _dense: structurally-zero blocks (layer 0) must stay as zero arrays so
-            # that every output irrep of the product exists (fixed irreps for linear_2)
-            m = _dense(self.linear_m(messages_agg)).mul_to_axis(self.x_mul)
-            xa = _dense(x_feats).mul_to_axis(self.x_mul)
-            prod = e3nn.tensor_product(m, xa, filter_ir_out=self.x_irreps_1)
-            messages_agg = prod.axis_to_mul()
-        delta = self.linear_2(messages_agg) + self.skip(species, features)
-        if sq_term is not None:
-            delta = delta + sq_term
-        delta = _dense(delta)
+        if fast:
+            delta, features, species, prev_features, drop_scale = self._delta_fast(
+                features, x_feats, species, sh, radial_basis, senders, receivers, edge_scale, prev_features, drop_scale,
+                messages_agg=messages_agg)
+        else:
+            if messages_agg is None:
+                messages_agg = self.aggregate(features, sh, radial_basis, senders, receivers, edge_scale,
+                                              species_pair=(species[receivers], species[senders]))
+            if NODE_LIMIT is not None:
+                # node-wise part for the first NODE_LIMIT rows only (receivers must all be < NODE_LIMIT)
+                k = NODE_LIMIT
+                messages_agg, features, species = _rows(messages_agg, k), _rows(features, k), species[:k]
+                prev_features, drop_scale = _rows(prev_features, k), _rows(drop_scale, k)
+            if not self.x_equivariant:
+                # x_feats is 1x0e: the tensor product with it is a plain scaling
+                if self.tp_backend == "cue":
+                    messages_agg = messages_agg * x_feats.array
+                else:
+                    messages_agg = e3nn.tensor_product(messages_agg, x_feats, filter_ir_out=self.msg_irreps)
+            sq_term = None
+            sym_energy = None
+            if self.sym_contraction and self.sym_target == "readout":
+                b = self.sym_term(messages_agg, species)
+                sym_energy = e3nn.gate(self.readout_sym1(b), even_act=jax.nn.silu, odd_act=jnp.tanh,
+                                       even_gate_act=jax.nn.silu)
+                sym_energy = self.readout_sym(sym_energy)
+            elif self.sym_contraction:
+                sq_term = self.sym_term(messages_agg, species)
+            elif self.in_layer_order == 2:
+                # channelwise symmetric square of the aggregated message (same channel->batch trick
+                # as the equivariant x product); antisymmetric paths of m (x) m vanish identically
+                m1 = _dense(self.linear_sq_in(messages_agg)).mul_to_axis(self.sq_mul)
+                sq = e3nn.tensor_product(m1, m1, filter_ir_out=self.sq_irreps_1).axis_to_mul()
+                sq_term = self.linear_sq(sq)
+            if self.x_equivariant:
+                # Recursive ACE product at the receiving node:  m_i (x) x_i, channelwise.
+                # Channel -> batch axis so that e3nn's (multiplicity-1) tensor product
+                # keeps every CG path  (l1, l2) -> l3 in output_irreps.
+                # _dense: structurally-zero blocks (layer 0) must stay as zero arrays so
+                # that every output irrep of the product exists (fixed irreps for linear_2)
+                m = _dense(self.linear_m(messages_agg)).mul_to_axis(self.x_mul)
+                xa = _dense(x_feats).mul_to_axis(self.x_mul)
+                prod = e3nn.tensor_product(m, xa, filter_ir_out=self.x_irreps_1)
+                messages_agg = prod.axis_to_mul()
+            delta = self.linear_2(messages_agg) + self.skip(species, features)
+            if sq_term is not None:
+                delta = delta + sq_term
+            delta = _dense(delta)
 
-        if self.update == "gate":
-            # Follow equiformer: gated activation (see _gated_activation; identical to
-            # e3nn.gate for natural-parity irreps, parity-safe for full-parity irreps)
-            delta = _gated_activation(delta, self.output_irreps)
-        elif self.update == "bilinear":
-            h = self.bl_mul // 2
-            zn = _rms_normalize(delta).mul_to_axis(self.bl_mul)          # (n, C, dim of the mul-1 irreps)
-            a, b = zn[:, :h], zn[:, h:]
-            q = e3nn.tensor_product(a, b, filter_ir_out=self.bl_irreps_1).axis_to_mul()
-            bl = _dense(self.linear_bl(q))
-            assert bl.irreps == delta.irreps, (bl.irreps, delta.irreps)
-            delta = e3nn.IrrepsArray(delta.irreps, delta.array + self.bl_gain[...].astype(delta.array.dtype) * bl.array)
-        elif self.update == "bigate":
-            u = _dense(self.linear_bg_in(_rms_normalize(delta)))
-            y = _bigate(u, self.bg_ls, self.bigate_channels, self.bg_paths)
-            bg = _dense(self.linear_bg_out(y))
-            assert bg.irreps == delta.irreps, (bg.irreps, delta.irreps)
-            delta = e3nn.IrrepsArray(delta.irreps, delta.array + self.bg_gain[...].astype(delta.array.dtype) * bg.array)
-        # update "linear": delta = z stays linear in (m, h); the stratum readout below is the
-        # only non-linearity (readout_mode "gated")
-        if self.gamma is not None:
-            delta = _scale_irreps(delta, self.gamma[...])
+            if self.update == "gate":
+                # Follow equiformer: gated activation (see _gated_activation; identical to
+                # e3nn.gate for natural-parity irreps, parity-safe for full-parity irreps)
+                delta = _gated_activation(delta, self.output_irreps)
+            elif self.update == "bilinear":
+                h = self.bl_mul // 2
+                zn = _rms_normalize(delta).mul_to_axis(self.bl_mul)          # (n, C, dim of the mul-1 irreps)
+                a, b = zn[:, :h], zn[:, h:]
+                q = e3nn.tensor_product(a, b, filter_ir_out=self.bl_irreps_1).axis_to_mul()
+                bl = _dense(self.linear_bl(q))
+                assert bl.irreps == delta.irreps, (bl.irreps, delta.irreps)
+                delta = e3nn.IrrepsArray(delta.irreps, delta.array + self.bl_gain[...].astype(delta.array.dtype) * bl.array)
+            elif self.update == "bigate":
+                u = _dense(self.linear_bg_in(_rms_normalize(delta)))
+                y = _bigate(u, self.bg_ls, self.bigate_channels, self.bg_paths)
+                bg = _dense(self.linear_bg_out(y))
+                assert bg.irreps == delta.irreps, (bg.irreps, delta.irreps)
+                delta = e3nn.IrrepsArray(delta.irreps, delta.array + self.bg_gain[...].astype(delta.array.dtype) * bg.array)
+            # update "linear": delta = z stays linear in (m, h); the stratum readout below is the
+            # only non-linearity (readout_mode "gated")
+            if self.gamma is not None:
+                delta = _scale_irreps(delta, self.gamma[...])
 
         # residual: "none" (original) -> next-layer features are the gated output;
         # "identity" / "identity_cum" -> h_{t+1} = h_t + delta_t (pre-norm ResNet; the
@@ -1062,7 +2128,13 @@ class RACEConvolution(nnx.Module):
             # orthogonal (Chebyshev-type) polynomials in the atomic basis instead of monomials.
             # delta plays the role of x T_t; prev_features = h_{t-1} (None for layers 0, 1).
             if prev_features is not None and self.input_irreps == self.output_irreps:
-                new_features = 2.0 * stream_delta - prev_features
+                d_segs, p_segs_ = _seg_get(stream_delta), _seg_get(prev_features)
+                if d_segs is not None and p_segs_ is not None and stream_delta.irreps == prev_features.irreps:
+                    # BAM_NODE_LAYOUT=kernel: the same elementwise recurrence on the segments (bitwise the same numbers)
+                    new_features = _tagged_from_segments(stream_delta.irreps,
+                                                         [2.0 * d - q_ for d, q_ in zip(d_segs, p_segs_)])
+                else:
+                    new_features = 2.0 * stream_delta - prev_features
             else:
                 new_features = stream_delta
             readout_in = new_features
@@ -1079,7 +2151,7 @@ class RACEConvolution(nnx.Module):
             readout_in = new_features if self.residual == "identity_cum" else delta
         features = new_features
 
-        node_energies = self.readout1(readout_in)
+        node_energies = self.readout1(_scalar_only(readout_in, self.readout1))
         if self.readout_mode == "gated":
             node_energies = e3nn.gate(
                 node_energies,
@@ -1899,15 +2971,63 @@ class RACE(nnx.Module):
         Returns:
             Per-node energies of shape (n_atoms, 1)
         """
+        from race_v2.kernels.radial_mlp import merge_mode
+        mlps = [getattr(l, "radial_mlp", None) for l in self.layers] if merge_mode() != "0" else None
+        if mlps is not None and any(m is None for m in mlps):
+            mlps = None
+        with radial_merge(mlps):
+            return self._node_energies_impl(positions, cell, cutoff, data, force_input)
+
+    def _node_energies_impl(self, positions, cell, cutoff, data, force_input=None):
+        """node_energies inside the radial_merge context (impl_jax3 (a))."""
         ctx = self._prelude(positions, cell, cutoff, data, force_input)
         features = ctx["features"]
         feats_hist = []
+        halo = _halo_ffi()
+        n_rows = positions.shape[0]
+
+        def all_rows(a):
+            """With NODE_LIMIT = K (node-wise work on the K owned rows only) a layer returns K rows: back to n_rows
+            (zeros below; the ghost rows of the features are then filled by the halo exchange)."""
+            if a.shape[0] == n_rows:
+                return a
+            return jnp.zeros((n_rows,) + a.shape[1:], a.dtype).at[:a.shape[0]].set(a)
+
+        def seg_rows(x, exchange):
+            """impl_jax6 95 (BAM_HALO_SEG=1): all_rows (+ the halo exchange) of a kernel-layout tagged x done on its
+            segments, flattened row-wise into ONE [n_rows, width] array (one exchange per layer, as before); the
+            result is tagged again.  None when x is not tagged (then the e3nn array is used, impl_jax5)."""
+            segs = _seg_get(x) if _halo_seg() else None
+            if segs is None:
+                return None
+            n = segs[0].shape[0]
+            widths = [sg.shape[1] * sg.shape[2] for sg in segs]
+            flat = all_rows(jnp.concatenate([sg.reshape(n, -1) for sg in segs], axis=-1))
+            if exchange:
+                flat = _halo_exchange(flat)
+            parts = _split_cols(flat, widths)
+            return _tagged_from_segments(x.irreps, [p.reshape((n_rows,) + sg.shape[1:]) for p, sg in zip(parts, segs)])
         for i in range(len(self.layers)):
+            if halo and i >= 1:
+                # the ghost rows of the layer input come from their owners (the layer-0 input, the species embedding, is local)
+                tagged = seg_rows(features, True)
+                if tagged is not None:
+                    features = tagged
+                else:
+                    dense = _dense(features)
+                    features = e3nn.IrrepsArray(dense.irreps, _halo_exchange(all_rows(dense.array)))
             feats_hist.append(features)
             prev_features = (feats_hist[i - 1] if (self.residual == "chebyshev" and i >= 2) else
                              feats_hist[1] if (self.residual == "neumann" and i >= 1) else None)
             features, stratum = self._layer_step(ctx, i, features, prev_features)
-            ctx["outputs"].append(stratum)
+            ctx["outputs"].append(all_rows(stratum) if halo else stratum)
+        if halo:
+            tagged = seg_rows(features, False)
+            if tagged is not None:
+                features = tagged
+            else:
+                dense = _dense(features)
+                features = e3nn.IrrepsArray(dense.irreps, all_rows(dense.array))
         return self._finalize(ctx, features)
 
     def _prelude(self, positions, cell, cutoff, data, force_input=None, atomic_basis=None,
@@ -2109,6 +3229,9 @@ class RACE(nnx.Module):
             outputs.append(e_pair)
         dens_force = (data.nodes.get('dens_force') if (self.dens and isinstance(data.nodes, dict)) else None)
         bo_q = []
+        agg0 = None
+        edge_segs = self._edge_segments(data)          # BAM_EDGE_TP=csr: once per call, used by every layer (else None)
+        _SEG_TAGS.clear()                              # BAM_NODE_LAYOUT=kernel: the segment tags of this traced call
         if self.x_mode == "basis" and atomic_basis is None:
             # layer-0 atomic basis A_i = aggregated layer-0 message of the species embedding
             # (equivariant, ungated, linear in the density); computed once, used by every layer
@@ -2116,9 +3239,28 @@ class RACE(nnx.Module):
             if self.layer_cutoff is not None and self.layer_cutoff[0] < self.cutoff - 1e-6:
                 edge_scale0 = cutoff_envelope(
                     r_norm, jnp.full_like(r_norm, self.layer_cutoff[0]), self.radial_polynomial_p, self.envelope_q)
-            atomic_basis = _dense(self.layers[0].aggregate(
-                features, sh, radial_basis, data.senders, data.receivers, edge_scale0,
-                species_pair=(species[data.receivers], species[data.senders])))
+            if _share_layer0() and not _remat_layers():
+                # the very aggregation layer 0 makes of the same inputs (_layer_step passes it on when layer 0 gets
+                # exactly these features and sh): in the fast path's kernel layout when layer 0 takes that path
+                layer0 = self.layers[0]
+                raw0 = layer0.uses_fast_path()
+                with edge_segments(edge_segs):
+                    m0 = layer0.aggregate(
+                        features, sh, radial_basis, data.senders, data.receivers, edge_scale0,
+                        species_pair=(species[data.receivers], species[data.senders]), raw=raw0)
+                if raw0:
+                    tp_irreps0, m0_raw = m0
+                    atomic_basis = _dense(e3nn.IrrepsArray(tp_irreps0, _ir_mul_to_mul_ir(tp_irreps0, m0_raw)))
+                    if _j4("BAM_NODE_LAYOUT") == "kernel" and not isinstance(m0_raw, tuple):
+                        _seg_tag(atomic_basis, _segments(tp_irreps0, m0_raw)[0])     # A_i as kernel-layout segments
+                else:
+                    atomic_basis = _dense(m0)
+                agg0 = (features, sh, m0)
+            else:
+                with edge_segments(edge_segs):
+                    atomic_basis = _dense(self.layers[0].aggregate(
+                        features, sh, radial_basis, data.senders, data.receivers, edge_scale0,
+                        species_pair=(species[data.receivers], species[data.senders])))
             if self.x_basis_lmax is not None:
                 # keep only l <= x_basis_lmax of A_i (fixed 0/1 mask over the mul_ir layout)
                 mask = jnp.asarray(self.x_basis_mask, dtype=atomic_basis.array.dtype)
@@ -2127,7 +3269,28 @@ class RACE(nnx.Module):
         return dict(features=features, radial_basis=radial_basis, sh=sh, species=species, data=data,
                     r_norm=locals().get("r_norm"), r_c=locals().get("r_c"), shell_env=shell_env, keep=keep,
                     x_feats=x_feats, x_species=x_species, atomic_basis=atomic_basis, outputs=outputs,
-                    layer_parts=layer_parts, dens_force=dens_force, bo_q=bo_q, s_core=s_core)
+                    layer_parts=layer_parts, dens_force=dens_force, bo_q=bo_q, s_core=s_core, agg0=agg0,
+                    edge_segs=edge_segs)
+
+    def _edge_segments(self, data):
+        """BAM_EDGE_TP=csr: receiver segments of the edge list (race_v2.kernels.edge_tp.build_segments over the real edges,
+        e < EDGE_REAL), built once here and used by every layer (_layer_step); the ones of an edge_segments(...) context
+        when it holds segments of these receivers (staged LAMMPS layer functions).  None when the kernel is not used."""
+        if _edge_tp_method() != "csr":
+            return None
+        blocker = edge_tp_csr_blocker(self)
+        if blocker is not None:
+            # edge chunks (BAM_EDGE_CHUNKS > 1) and the e3nn backend keep their own code -> say so once instead of
+            # silently running without the kernel (the LAMMPS export raises instead)
+            _warn_once("csr_fallback", f"BAM_EDGE_TP=csr has no effect here ({blocker}); the model runs without the csr "
+                       "kernel")
+            return None
+        if EDGE_SEGS is not None and EDGE_SEGS.receivers is data.receivers:
+            return EDGE_SEGS
+        from race_v2.kernels import edge_tp as ETP
+        n_nodes = data.nodes["species"].shape[0]
+        e_real = EDGE_REAL if EDGE_REAL is not None else data.receivers.shape[0]
+        return ETP.build_segments(data.receivers, e_real, n_nodes)
 
     def _condition(self, ctx: Dict, i: int, features):
         """Hook: the node features entering interaction layer i (subclasses add per-structure conditioning, e.g.
@@ -2160,7 +3323,31 @@ class RACE(nnx.Module):
             # Receiving node's current features -> hidden irreps (equivariant x_i)
             x_feats = self.x_projs[i](separated_layer_norm(_rows(features, K)))
         elif self.x_mode == "basis":
-            if self.x_basis_layers is None or i in self.x_basis_layers:
+            x_done = False
+            # impl_jax6 95: with NODE_LIMIT (halo export) the K owned rows of the tagged A_i (BAM_HALO_SEG=1)
+            ab_k = atomic_basis if K is None else (_rows(atomic_basis, K) if _halo_seg() else None)
+            ab_segs = _seg_get(ab_k) if ab_k is not None else None
+            sp_x = species if K is None else species[:K]
+            if (ab_segs is not None and (self.x_basis_layers is None or i in self.x_basis_layers)
+                    and self.x_norm in (None, "rms", "hill")):
+                # BAM_NODE_LAYOUT=kernel: x = normalise(Linear(A_i)) on the kernel-layout segments (the terms of the
+                # e3nn code below; the mean of squares is summed per segment)
+                xs = _vanilla_on_segments(self.x_projs[i], ab_segs, [ir for _, ir in atomic_basis.irreps])
+                if xs is not None and all(v is not None for v in xs):
+                    if self.x_norm is not None:
+                        tot_x = sum(v.shape[1] * v.shape[2] for v in xs)
+                        ms = (sum(jnp.sum(v * v, axis=(1, 2)) for v in xs) / tot_x + 1e-6)[:, None, None]
+                        fac = jax.lax.rsqrt(ms)
+                        if self.x_norm == "hill":
+                            ab_h = self.x_hill[...][min(i, 1) if self.tie_operator else i]
+                            fac = fac * (2.0 * jax.nn.sigmoid(ab_h[0][sp_x][:, None, None] * 0.5 * jnp.log(ms)
+                                                              + ab_h[1][sp_x][:, None, None]))
+                        xs = [v * fac for v in xs]
+                    x_feats = _tagged_from_segments(self.x_projs[i].irreps_out, xs)
+                    x_done = True
+            if x_done:
+                pass
+            elif self.x_basis_layers is None or i in self.x_basis_layers:
                 x_feats = _dense(self.x_projs[i](_rows(atomic_basis, K)))
                 if self.x_norm == "rms":
                     x_feats = _rms_normalize(x_feats)
@@ -2174,7 +3361,8 @@ class RACE(nnx.Module):
                 x_feats = _rows(x_species, K)          # per-species x (scalar-only), as in v7_ab
         else:
             x_feats = _rows(x_feats, K)
-        f_energy = (f_readout(sp_k, _rows(features, K)) if f_readout is not None else None)
+        f_energy = (f_readout(sp_k, _scalar_only(_rows(features, K), f_readout.x_readout1))
+                    if f_readout is not None else None)
         edge_scale = None
         if self.layer_cutoff is not None and self.layer_cutoff[i] < self.cutoff - 1e-6:
             edge_scale = cutoff_envelope(
@@ -2197,26 +3385,35 @@ class RACE(nnx.Module):
             # split / merge so the checkpointed function is pure (nnx.remat on the module raised
             # "Cannot mutate Param from a different trace level")
             l_def, l_state = nnx.split(layer)
+            segs = ctx.get("edge_segs")                  # csr segments: checkpoint arguments (receivers re-traced)
+            seg_arrays = None if segs is None else (segs.perm, segs.start, segs.cnt, segs.e_real)
 
-            def _call(st, f, xf, sp, y, rb, snd, rcv, es, ds, pf):
+            def _call(st, f, xf, sp, y, rb, snd, rcv, es, ds, pf, sa):
                 lyr = nnx.merge(l_def, st)
-                return lyr(f, xf, sp, y, rb, snd, rcv, edge_scale=es, drop_scale=ds, prev_features=pf)
+                with edge_segments(None if sa is None else type(segs)(*sa, receivers=rcv)):
+                    return lyr(f, xf, sp, y, rb, snd, rcv, edge_scale=es, drop_scale=ds, prev_features=pf)
             node_energies, features = jax.checkpoint(_call)(
                 l_state, features, x_feats, data.nodes["species"], sh_i, radial_basis, data.senders,
-                data.receivers, edge_scale, drop_scale, prev_features)
+                data.receivers, edge_scale, drop_scale, prev_features, seg_arrays)
         else:
-            node_energies, features = layer(
-                features,
-                x_feats,
-                data.nodes["species"],
-                sh_i,
-                radial_basis,
-                data.senders,
-                data.receivers,
-                edge_scale=edge_scale,
-                drop_scale=drop_scale,
-                prev_features=prev_features,
-            )
+            # layer 0 of x_mode "basis": its aggregation is the atomic basis of _prelude when it gets the very features
+            # and sh that went into it (not so after _condition / shell_sk_gate changed them, or with a given A_i)
+            agg0 = ctx.get("agg0") if i == 0 else None
+            shared = agg0[2] if (agg0 is not None and features is agg0[0] and sh_i is agg0[1]) else None
+            with edge_segments(ctx.get("edge_segs")):     # BAM_EDGE_TP=csr: the segments of _prelude (else None)
+                node_energies, features = layer(
+                    features,
+                    x_feats,
+                    data.nodes["species"],
+                    sh_i,
+                    radial_basis,
+                    data.senders,
+                    data.receivers,
+                    edge_scale=edge_scale,
+                    drop_scale=drop_scale,
+                    prev_features=prev_features,
+                    messages_agg=shared,
+                )
         if self.feature_norm == "rms":
             features = _rms_normalize(_dense(features))
         if i == 0 and dens_force is not None:
@@ -2225,7 +3422,7 @@ class RACE(nnx.Module):
         if self.bond_order is not None and self.bond_order_shape:
             q = _dense(features).filter(keep="0e").array
             bo_q.append(q * jax.lax.rsqrt(jnp.mean(q * q, axis=-1, keepdims=True) + 1e-6))
-        x_energy = (x_readout(sp_k, x_feats) if x_readout is not None else None)
+        x_energy = (x_readout(sp_k, _scalar_only(x_feats, x_readout.x_readout1)) if x_readout is not None else None)
         if self.stratum_gain == "uniform":
             gain = 1.0
         elif self.stratum_gain == "jackson":

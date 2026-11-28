@@ -120,10 +120,197 @@ def _linear_indexed_ragged(
     return lin.aggregate_paths(paths, (n,), input.dtype)
 
 
+def _linear_indexed_present(
+    input: e3nn.IrrepsArray,
+    lin: FunctionalLinear,
+    get_parameter: Callable[[str, Tuple[int, ...], float, Any], jax.Array],
+    indices: jax.Array,
+    num_indexed_weights: int,
+    max_present: int,
+) -> e3nn.IrrepsArray:
+    """Same result as _linear_indexed for input (N, dim) and indices (N,) when at most `max_present` different indices
+    occur: only the weights of the indices present are used,
+        y_n = W[index_n]^T x_n = sum_s [index_n == present_s] W[present_s]^T x_n,
+    as ONE matrix product per block, (N * d, max_present * mul_in) @ (max_present * mul_in, mul_out), the rows being
+    x_n placed in the slot of its index.  No per-node weights (N, mul_in, mul_out) as the gather, no sorted groups as
+    ragged_dot (slow on the GPU).  With MORE than max_present different indices the result is WRONG (the extra ones
+    are dropped by jnp.unique): the caller has to guarantee the bound (the LAMMPS / dsMD export records it)."""
+    input = input.rechunk(lin.irreps_in)
+    n = input.shape[0]
+    s_max = int(max_present)
+    present = jnp.unique(indices, size=s_max, fill_value=num_indexed_weights - 1)      # sorted, padded with the largest index
+    slot = jnp.searchsorted(present, indices)                                         # (N,) in [0, s_max)
+    onehot = jax.nn.one_hot(slot, s_max, dtype=input.dtype)                           # (N, s_max)
+    paths = []
+    for ins in lin.instructions:
+        name = (f"b[{ins.i_out}] {lin.irreps_out[ins.i_out]}" if ins.i_in == -1
+                else f"w[{ins.i_in},{ins.i_out}] {lin.irreps_in[ins.i_in]},{lin.irreps_out[ins.i_out]}")
+        w = get_parameter(name, (num_indexed_weights,) + ins.path_shape, ins.weight_std, input.dtype)
+        if ins.i_in == -1:
+            paths.append(ins.path_weight * w[indices].reshape(n, -1, 1))
+            continue
+        x = input.chunks[ins.i_in]                           # (N, mul_in, d) or None
+        if x is None:
+            paths.append(None)
+            continue
+        mul_in, d = x.shape[1], x.shape[2]
+        wp = w.astype(x.dtype)[present].reshape(s_max * mul_in, -1)                   # (s_max * mul_in, mul_out)
+        rows = jnp.swapaxes(x, 1, 2)                                                  # (N, d, mul_in)
+        rows = (onehot[:, None, :, None] * rows[:, :, None, :]).reshape(n * d, s_max * mul_in)
+        y = jnp.swapaxes((rows @ wp).reshape(n, d, -1), 1, 2)                         # (N, mul_out, d)
+        paths.append(ins.path_weight * y)
+    return lin.aggregate_paths(paths, (n,), input.dtype)
+
+
+def _indexed_tile() -> int:
+    """BAM_INDEXED_TILE (default 256): nodes per tile of BAM_INDEXED_LINEAR=tiles."""
+    import os
+    return max(1, int(os.environ.get("BAM_INDEXED_TILE", "256") or 256))
+
+
+def _tile_plan(slot, n: int, s_max: int, B: int):
+    """Species-aligned row tiles for BAM_INDEXED_LINEAR=tiles (static shapes, no host synchronisation): the n rows sorted
+    by species slot (stable) and laid out so that every species starts at a tile boundary -- T = ceil(n / B) + s_max
+    tiles of B rows, each holding rows of ONE species (the tail of a species' last tile and the unused tiles are zero
+    rows).  -> (src [T*B]: source row of every tile row, n for a zero row; pos [n]: tile row of every source row;
+    tile_slot [T]: the species slot of every tile; T)."""
+    i32 = jnp.int32
+    T = -(-n // B) + s_max
+    slot = slot.astype(i32)
+    perm = jnp.argsort(slot, stable=True).astype(i32)                    # sorted position -> row
+    cnt = jnp.zeros((s_max,), i32).at[slot].add(1)                       # rows per slot
+    off = jnp.cumsum(cnt) - cnt                                          # first sorted position of every slot
+    tiles = (cnt + (B - 1)) // B                                         # tiles per slot
+    toff = jnp.cumsum(tiles) - tiles                                     # first tile of every slot
+    rank = jnp.zeros((n,), i32).at[perm].set(jnp.arange(n, dtype=i32))   # row -> sorted position
+    pos = toff[slot] * B + (rank - off[slot])                            # row -> tile row
+    t_ar = jnp.arange(T, dtype=i32)
+    tile_slot = jnp.clip(jnp.searchsorted(jnp.cumsum(tiles), t_ar, side="right"), 0, s_max - 1).astype(i32)
+    p_ar = jnp.arange(T * B, dtype=i32)
+    ts = jnp.repeat(tile_slot, B)
+    k = p_ar - toff[ts] * B                                              # rank inside the slot
+    valid = (k >= 0) & (k < cnt[ts]) & (p_ar // B < jnp.sum(tiles))
+    src = jnp.where(valid, perm[jnp.clip(off[ts] + k, 0, n - 1)], n)
+    return src, pos, tile_slot, T
+
+
+def _rows_take(x, idx, back, n_back: int):
+    """x_ext[idx] (x_ext = x with one zero row appended; idx may be the row count of x = that zero row), with the
+    transpose written as a GATHER: when idx / back are inverse to each other on the rows that matter (back[r] = the
+    position p with idx[p] = r, or n_back for 'no position': zero), the cotangent of x is g_ext[back].  Both directions
+    are row gathers (no scatter-add)."""
+    @jax.custom_vjp
+    def take(x_):
+        z = jnp.concatenate([x_, jnp.zeros((1,) + x_.shape[1:], x_.dtype)], axis=0)
+        return z[idx]
+
+    def fwd(x_):
+        return take(x_), None
+
+    def bwd(_, g):
+        z = jnp.concatenate([g, jnp.zeros((1,) + g.shape[1:], g.dtype)], axis=0)
+        return (z[back],)
+    take.defvjp(fwd, bwd)
+    return take(x)
+
+
+def _linear_indexed_tiles(
+    input: e3nn.IrrepsArray,
+    lin: FunctionalLinear,
+    get_parameter: Callable[[str, Tuple[int, ...], float, Any], jax.Array],
+    indices: jax.Array,
+    num_indexed_weights: int,
+    max_present: int,
+) -> e3nn.IrrepsArray:
+    """_linear_indexed_present with the product on species-aligned row tiles (BAM_INDEXED_LINEAR=tiles, impl_jax4 91):
+    the rows gathered into tiles of one species each (_tile_plan), ONE batched product [T, B d, mul_in] @ W[species of
+    the tile] per block (the multiplications of the indexed linear itself instead of max_present times as many), the
+    result gathered back.  Same y_n = W[index_n]^T x_n per row; same bound on the number of different indices."""
+    input = input.rechunk(lin.irreps_in)
+    n = input.shape[0]
+    s_max = int(max_present)
+    present = jnp.unique(indices, size=s_max, fill_value=num_indexed_weights - 1)
+    slot = jnp.searchsorted(present, indices)
+    B = _indexed_tile()
+    src, pos, tile_slot, T = _tile_plan(slot, n, s_max, B)
+    paths = []
+    for ins in lin.instructions:
+        name = (f"b[{ins.i_out}] {lin.irreps_out[ins.i_out]}" if ins.i_in == -1
+                else f"w[{ins.i_in},{ins.i_out}] {lin.irreps_in[ins.i_in]},{lin.irreps_out[ins.i_out]}")
+        w = get_parameter(name, (num_indexed_weights,) + ins.path_shape, ins.weight_std, input.dtype)
+        if ins.i_in == -1:
+            paths.append(ins.path_weight * w[indices].reshape(n, -1, 1))
+            continue
+        x = input.chunks[ins.i_in]                           # (N, mul_in, d) or None
+        if x is None:
+            paths.append(None)
+            continue
+        mul_in, d = x.shape[1], x.shape[2]
+        wt = w.astype(x.dtype)[present][tile_slot]                                    # (T, mul_in, mul_out)
+        rows = jnp.swapaxes(x, 1, 2)                                                  # (N, d, mul_in)
+        xt = _rows_take(rows, src, pos, T * B).reshape(T, B * d, mul_in)
+        yt = jnp.matmul(xt, wt).reshape(T * B, d, -1)
+        y = jnp.swapaxes(_rows_take(yt, pos, src, n), 1, 2)                           # (N, mul_out, d)
+        paths.append(ins.path_weight * y)
+    return lin.aggregate_paths(paths, (n,), input.dtype)
+
+
+def _linear_vanilla_factored(input: e3nn.IrrepsArray, lin: FunctionalLinear, get_factors) -> e3nn.IrrepsArray:
+    """_linear_vanilla for input (N, dim) with the low-rank blocks applied as two products, x -> (x U) V, instead of with
+    the folded matrix W = r**-0.5 U V: N d (mul_in r + r mul_out) multiplications instead of N d mul_in mul_out (linear_2
+    of nx1r: 12,672 -> 2,048 components with r = 32, 3.4 times fewer).  get_factors(name) -> (U or W or bias, V or None)."""
+    input = input.rechunk(lin.irreps_in)
+    n = input.shape[0]
+    paths = []
+    for ins in lin.instructions:
+        name = (f"b[{ins.i_out}] {lin.irreps_out[ins.i_out]}" if ins.i_in == -1
+                else f"w[{ins.i_in},{ins.i_out}] {lin.irreps_in[ins.i_in]},{lin.irreps_out[ins.i_out]}")
+        u, v = get_factors(name)
+        if ins.i_in == -1:
+            paths.append(ins.path_weight * jnp.broadcast_to(u.astype(input.dtype).reshape(1, -1, 1), (n, u.shape[0], 1)))
+            continue
+        x = input.chunks[ins.i_in]                           # (N, mul_in, d) or None
+        if x is None:
+            paths.append(None)
+            continue
+        if v is None:
+            y = jnp.einsum("uw,nui->nwi", u.astype(x.dtype), x)
+        else:
+            y = jnp.einsum("rw,nri->nwi", v.astype(x.dtype), jnp.einsum("ur,nui->nri", u.astype(x.dtype), x)) * (v.shape[0] ** -0.5)
+        paths.append(ins.path_weight * y)
+    return lin.aggregate_paths(paths, (n,), input.dtype)
+
+
+def lowrank_linear_impl() -> str:
+    """'folded' (default: W = U V formed, one product) or 'factored' (environment BAM_LINEAR_LOWRANK, read at trace time)."""
+    import os
+    return os.environ.get("BAM_LINEAR_LOWRANK", "folded")
+
+
 def indexed_linear_impl() -> str:
-    """'gather' (default, original) or 'ragged' (environment BAM_INDEXED_LINEAR=ragged, read at trace time)."""
+    """'gather' (default, original), 'ragged', 'present' or 'tiles' (environment BAM_INDEXED_LINEAR, read at trace time);
+    'present' needs BAM_INDEXED_MAX_PRESENT = the largest number of different species in one graph.
+    'tiles' (impl_jax4 91) = 'present' here; the fast node path of race.py (BAM_NODE_LAYOUT=kernel) then applies the
+    species-indexed linear of the layer input on species-aligned row tiles (race._indexed_on_segments: one batched
+    product with the weights of each tile's species, 1x the multiplications instead of max_present x)."""
     import os
     return os.environ.get("BAM_INDEXED_LINEAR", "gather")
+
+
+def _tiles_everywhere() -> bool:
+    """BAM_INDEXED_TILES_ALL=1 (default 0, read at trace time): BAM_INDEXED_LINEAR=tiles also for the species-indexed
+    linears outside the fast node path's segments (the readouts' first layers, layer 0's skip): _linear_indexed_tiles
+    instead of the one-hot product.  0: only race._indexed_on_segments uses tiles (the configuration measured in 91)."""
+    import os
+    return os.environ.get("BAM_INDEXED_TILES_ALL", "0") == "1"
+
+
+def indexed_max_present() -> int:
+    import os
+    v = int(os.environ.get("BAM_INDEXED_MAX_PRESENT", "0") or 0)
+    if v < 1:
+        raise ValueError("BAM_INDEXED_LINEAR=present needs BAM_INDEXED_MAX_PRESENT=<largest number of species in a graph>")
+    return v
 
 
 class Linear(nnx.Module):
@@ -458,7 +645,16 @@ class Linear(nnx.Module):
 
         if self.linear_type == "vanilla":
             assert weights is None, assertion_message
-            output = _linear_vanilla(input, self._linear, get_parameter)
+            if self.weight_rank is not None and input.ndim == 2 and lowrank_linear_impl() == "factored":
+                def get_factors(name: str):
+                    attr_name = self._weight_name_mapping[name]
+                    lv = self._lowv_name(attr_name)
+                    u = getattr(self, attr_name).value
+                    v = getattr(self, lv).value if (not name.startswith("b[") and hasattr(self, lv)) else None
+                    return u, v
+                output = _linear_vanilla_factored(input, self._linear, get_factors)
+            else:
+                output = _linear_vanilla(input, self._linear, get_parameter)
 
         if self.linear_type == "indexed":
             assert weights is not None, assertion_message
@@ -466,7 +662,15 @@ class Linear(nnx.Module):
                 if not weights.irreps.is_scalar():
                     raise ValueError("weights must be scalar")
                 weights = weights.array
-            if indexed_linear_impl() == "ragged" and input.ndim == 2 and weights.ndim == 1:
+            if indexed_linear_impl() == "tiles" and input.ndim == 2 and weights.ndim == 1 and _tiles_everywhere():
+                output = _linear_indexed_tiles(
+                    input, self._linear, get_parameter, weights, self.num_indexed_weights, indexed_max_present()
+                )
+            elif indexed_linear_impl() in ("present", "tiles") and input.ndim == 2 and weights.ndim == 1:
+                output = _linear_indexed_present(
+                    input, self._linear, get_parameter, weights, self.num_indexed_weights, indexed_max_present()
+                )
+            elif indexed_linear_impl() == "ragged" and input.ndim == 2 and weights.ndim == 1:
                 output = _linear_indexed_ragged(
                     input, self._linear, get_parameter, weights, self.num_indexed_weights
                 )

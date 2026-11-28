@@ -29,3 +29,13 @@ lammps/test_pjrt
 # local PC (docs/LOCAL_TEST_PROMPT.md)
 .venv/
 data_local/
+
+# custom CUDA kernels (race_v2/kernels): built libraries, generated sources and compile caches
+# (the default caches are outside the tree: ~/.cache/race_v2/edge_tp (JAX), ~/.cache/race_v2/torch_kernels (torch))
+*.so
+race_v2/kernels/**/cache/
+kernel_cache/
+edge_tp_cache/
+nvrtc*/
+inductor_cache/
+triton_cache/

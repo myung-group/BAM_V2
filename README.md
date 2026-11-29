@@ -252,9 +252,10 @@ atoms.calc = RACEv2Calculator('model.pt', device='cuda')    # dtype='float64', c
   energy, forces and stress on 37 structures with the core exclusion on and off (12 rattled crystals of 4-32 atoms
   and 25 dimers / compressed crystals with pairs near or inside r_in). On the 12 crystals the core exclusion changes
   nothing (|ΔE| < 1e-14 eV); it changes 7 of the 25 close-contact structures.
-- The WBM and κ numbers in the table below were computed with the core exclusion off. With the calculator default
-  they are now evaluated with it on; the count of WBM / κ structures with a pair inside r_in is still open, so
-  equality of the two settings on those sets is expected but not verified.
+- The WBM and κ numbers in the table below were computed with the core exclusion off. No atom pair lies inside r_in
+  in the 256,963 WBM initial structures, the 256,963 relaxed structures or the 103 PhononDB structures (counted on
+  2026-11-24; smallest d − r_in: 0.36, 0.41 and 0.96 Å), so both settings give identical results on these sets. The
+  κ run of the Matbench Discovery submission, with the core exclusion on, gives κ SRME 0.1616 (0.162 in the table).
 
 ### Effect (Matbench Discovery, unique prototypes, float64, no energy corrections, last epoch of a fixed schedule)
 

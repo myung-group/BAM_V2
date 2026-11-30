@@ -60,7 +60,8 @@ atoms.get_potential_energy(), atoms.get_forces(), atoms.get_stress()
   1463 -> 1912 ms per force call, float32 3.77 -> 1.45 GB and 341 -> 388 ms; forces equal to 3e-16 eV/A (float64).
 
 **Calculator defaults (2026-11-24).** `RACEv2Calculator(model)` runs in float64 with the core exclusion on, the same
-defaults as `race_v2.inference.predict.ase_calculator`, and returns energy, forces and stress.
+defaults as the JAX calculator, and returns energy, forces and stress. `race_v2.RACEv2Calculator('model.pt')` (one class
+for both backends, JAX by default) runs this class for a `.pt` file or with `backend='torch'`.
 - `core_exclusion=True`: the r_in table stored in the model file when it has one (`convert --core-exclusion ...`, or a
   checkpoint config with `core_exclusion`), else the table of the RACE v2.1 training data
   (`configs/race_v2.1_oam/mindist_train_mptrj_salex_omat24.json`, cap 0.5, width 0.1 Å). `False`: off. A dict: that

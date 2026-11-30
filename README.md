@@ -232,12 +232,16 @@ the WBM / κ structures falls below r_in (which would make the two settings diff
 calculator gets float64 and the core exclusion without any environment variable:
 
 ```python
-from race_v2.inference.predict import ase_calculator        # JAX
-atoms.calc = ase_calculator('ckpt.pkl')                      # x64=True, core_exclusion=True
-from race_v2_torch.calculator import RACEv2Calculator       # PyTorch port (PYTHONPATH=<repo>/race_v2_torch)
-atoms.calc = RACEv2Calculator('model.pt', device='cuda')    # dtype='float64', core_exclusion=True
+from race_v2 import RACEv2Calculator                         # one class for both backends (2026-11-30)
+atoms.calc = RACEv2Calculator('ckpt.pkl')                    # JAX, the default backend; dtype='float64', core_exclusion=True
+atoms.calc = RACEv2Calculator('model.pt')                    # a .pt file -> PyTorch port (or backend='torch'); same defaults
 ```
 
+- The backend is JAX unless the model is a `.pt` / `.pth` file or `backend='torch'` is given. The class imports the chosen
+  backend only, so the same script runs in an environment with only JAX or only PyTorch (there: the repository on
+  `PYTHONPATH`).
+- `race_v2.inference.predict.ase_calculator(ckpt)` is a kept name for `RACEv2Calculator(ckpt, backend='jax')`;
+  `race_v2_torch.calculator.RACEv2Calculator` is the PyTorch class the `torch` backend runs.
 - Both return energy, forces and stress (Voigt, eV/Å³, ASE sign), so variable-cell relaxations and NPT run with either.
 - float64 is the default because the thermal conductivity needs it (κ SRME of v2.0: 0.229 in float64, 0.861 in
   float32). `x64=False` / `dtype='float32'` give the training precision.
@@ -333,7 +337,7 @@ python -m race_v2.training.train configs/base/race_v2_base_recipe.json
 # prediction (float64 inference of a float32-trained model: BAM_PREDICT_X64=1)
 python -m race_v2.inference.predict --help
 # ASE calculator (energy, forces, stress; float64 and core exclusion on by default):
-#   from race_v2.inference.predict import ase_calculator; atoms.calc = ase_calculator('ckpt.pkl')
+#   from race_v2 import RACEv2Calculator; atoms.calc = RACEv2Calculator('ckpt.pkl')
 # molecular dynamics
 python -m race_v2.inference.md_run --help
 # unit tests

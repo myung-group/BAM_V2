@@ -1,145 +1,165 @@
-"""Tabular training logger (port of ``bam_torch.utils.logger.Logger`` from BAM-torch-V2).
+"""Training log table: the ``Logger`` of BAM-torch (v1), ``bam_torch/utils/logger.py`` of
+https://github.com/myung-group/BAM-torch (2026-11-30; before: a rewritten port with other column widths).
 
-One header, then one line per epoch, grouped into column blocks:
+The class below is that file unchanged; the only difference is that ``date`` (``bam_torch.utils.utils.date``) is defined
+here, because race_v2/training/utils.py imports JAX and this module must not.
 
-    MM/DD/YYYY HH:MM:SS   EPOCH  TIME(s) | TRAIN ________________________ | VALID _______________________________ | LR
-                                         | LOSS       E_LOSS     F_LOSS    | LOSS       E_RMSE     F_RMSE    ...   |
-    -----------------------------------------------------------------------------------------------------------------
-    10/26/2026 14:01:12   1      17.3    | 0.000750   0.000024   0.000726  | 0.000333   20.9       26.6      ...   | 0.01
+    logger = Logger(log_config, loss_config, log_length, fout)
+    logger.print_logger_head()
+    logger.print_epoch_loss({'date': date(), 'epoch': 1}, train_values, valid_values, lr)
 
-Usage::
-
-    logger = Logger(
-        groups={"step": ["epoch", "time"],
-                "train": ["loss", "E_loss", "F_loss", "grad"],
-                "valid": ["loss", "E_RMSE", "F_RMSE", "E_MAE", "F_MAE"],
-                "lr": ["lr"]},
-        fout=fout, precision="simple")
-    logger.print_head()
-    logger.print_row({"epoch": 1, "time": 17.3}, {"loss": .., ...}, {"loss": .., ...}, {"lr": 1e-2})
-    logger.message("free text line")          # goes to the same file (and stdout)
+The table goes to ``fout`` and to stdout.  ``log_config``: four groups, {'step': ['date', ...], 'train': [...],
+'valid': [...], 'lr': ['lr']}; the names 'loss_e' / 'loss_f' / 'loss_s' get the loss type of ``loss_config`` in the header
+(HUBER_E, ...).  race_v2/training/train.py builds it (config keys log_config, log_length).
 """
-
-from __future__ import annotations
-
-import datetime
-import sys
-from typing import Dict, Iterable, List, Optional, TextIO
+from datetime import datetime
+from copy import deepcopy
 
 
-def date() -> str:
-    return datetime.datetime.now().strftime("%m/%d/%Y %H:%M:%S")
+def date(fmt="%m/%d/%Y %H:%M:%S"):
+    return datetime.now().strftime(fmt)
 
 
 class Logger:
-    def __init__(
-        self,
-        groups: Dict[str, List[str]],
-        fout: Optional[TextIO] = None,
-        precision: str = "simple",
-        echo: bool = True,
-        units: Optional[Dict[str, str]] = None,
-    ):
+    def __init__(self, log_config, loss_config, log_length, fout):
+        """ Default of log_config
+        log_config = {'step': ['date', 'epoch'],
+                      'train': ['loss', 'loss_e', 'loss_f'],
+                      'valid': ['loss', 'loss_e', 'loss_f'],
+                      'lr': ['lr']}
+        loss_config = {'energy_loss': 'mse', 'force_loss': 'mse'}
+        log_length = 'simple' or 'precise'
         """
-        groups    : ordered dict  group name -> list of column names.  The first
-                    group is the "step" block (printed with the date), the last
-                    group is printed without a trailing divider.
-        fout      : file to write to (None = file output disabled).
-        precision : "simple" (5 significant digits) or "precise" (10).
-        echo      : also print to stdout.
-        units     : optional column -> unit suffix shown in the header, e.g. {"F_RMSE": "meV/A"}.
-        """
-        self.groups = {k: list(v) for k, v in groups.items()}
+        self.log_config = log_config
+        self.loss_config = loss_config
+        self.length = 5
+        self.space = 11
+        if log_length == 'precise':
+            self.length = 10
+            self.space = 16
+        self.logger_config, self.separator = self.configure_logger()
         self.fout = fout
-        self.echo = echo
-        self.units = units or {}
-        self.sig = 5 if precision == "simple" else 10
-        self.width = 11 if precision == "simple" else 16
-        self.date_width = 21
-        self.divider = " | "
-        self._widths = self._column_widths()
-        self.separator = "-" * len(self._format_header_line())
 
-    # ------------------------------------------------------------------ layout
-    def _column_widths(self) -> Dict[str, List[int]]:
-        widths = {}
-        for gi, (g, cols) in enumerate(self.groups.items()):
-            w = []
-            for c in cols:
-                label = self._label(c)
-                if gi == 0:
-                    w.append(max(len(label) + 2, 8))
+    def configure_logger(self):
+        if self.loss_config != None:
+            log_config = deepcopy(self.log_config)
+            for key, values in self.log_config.items():
+                for i, value in enumerate(values):
+                    if value == 'loss_e':
+                        log_config[key][i] = f"{self.loss_config['energy_loss']}_e"
+                    elif value == 'loss_f':
+                        log_config[key][i] = f"{self.loss_config['force_loss']}_f"
+                    elif value == 'loss_s':
+                        log_config[key][i] = f"{self.loss_config['stress_loss']}_s"
+        divider = " | "
+        logger = {}
+        keys = list(log_config.keys())
+        for k in range(len(log_config)):
+            if k == 0:
+                key = keys[k].upper()
+                line = f"{'MM/DD/YYYY HH/MM/SS':<23}"
+                space = [23]
+                key_values = list(log_config.values())[k]
+                del key_values[0]
+                for v in range(len(key_values)):
+                    line += f"{key_values[v].upper():{len(key_values[v])+2}}"
+                    space += [len(key_values[v])+2]
+                line += divider
+                logger[f'{key}'] = [line, space]
+            else:
+                key = keys[k].upper()
+                line = ""
+                space = []
+                key_values = list(log_config.values())[k]
+                if k < 3: #len(log_config)-1:
+                    spc = self.space
                 else:
-                    w.append(max(self.width, len(label) + 2))
-            widths[g] = w
-        return widths
+                    spc = self.space-6
+                for v in range(len(key_values)):
+                    line += f"{key_values[v].upper():{spc}}"
+                    space += [spc]
+                if k < 3: #len(log_config)-1:
+                    line += divider
+                logger[f'{key}'] = [line, space]
+        separator = '-' * sum(len(v[0]) for v in logger.values())
+                
+        return logger, separator
 
-    def _label(self, col: str) -> str:
-        u = self.units.get(col)
-        return f"{col}[{u}]" if u else col
+    def print_logger_head(self):
+        head = ""
+        LINE = ""
+        keys = list(self.logger_config.keys())
+        values = list(self.logger_config.values())
+        divider = "| "
+        last = len(self.logger_config) - 1
+        for k in range(len(self.logger_config)):
+            if k == 0:
+                key_values = values[k]
+                line = key_values[0]
+                separator = ' ' * (len(line)-len(divider))
+                head += separator
+                LINE += line
+            elif k < last: #len(self.logger_config)-1:
+                key_values = values[k]
+                key = keys[k]
+                line = key_values[0]
+                separator = '_' * (len(line)-len(divider)-len(key))
+                head = head + divider + key + separator
+                LINE += line
+            else:
+                key_values = values[k]
+                key = keys[k]
+                line = key_values[0]
+                head += divider
+                LINE += line
+        #separator = '-' * len(LINE)
+        print(head, file=self.fout)
+        print(LINE, file=self.fout)
+        print(self.separator, file=self.fout)
+        self.fout.flush()
+        print(date())
+        print(head)
+        print(LINE)
+        print(self.separator)
+        #self.separator = separator
+    
+    def get_seperator(self):
+        return self.separator
+    
+    def print_epoch_loss(self, step_dict, epoch_loss_train, epoch_loss_valid, lr=None):
 
-    def _format_header_line(self) -> str:
-        line = f"{'MM/DD/YYYY HH:MM:SS':<{self.date_width}}"
-        parts = []
-        for gi, (g, cols) in enumerate(self.groups.items()):
-            s = "".join(f"{self._label(c).upper():<{w}}" for c, w in zip(cols, self._widths[g]))
-            parts.append(s)
-        line += parts[0]
-        for s in parts[1:]:
-            line += self.divider + s
-        return line
+        keys = list(self.log_config.keys())
+        #assert len(step_dict) == len(self.log_config[keys[0]])         # step
+        #assert len(epoch_loss_train) == len(self.log_config[keys[1]])  # train or predict
+        #assert len(epoch_loss_valid) == len(self.log_config[keys[2]])  # valid or exact
+        
+        values = list(self.log_config.values())
+        _intervals = list(self.logger_config.values())
+        intervals = [item[1] for item in _intervals]
 
-    def _format_group_line(self) -> str:
-        line = " " * self.date_width + " " * sum(self._widths[list(self.groups)[0]])
-        for g in list(self.groups)[1:]:
-            block_w = sum(self._widths[g])
-            name = g.upper()
-            line += self.divider + name + "_" * max(block_w - len(name), 0)
-        return line
+        LINE = ""
+        divider = " | "
+        key = values[0]
+        for k in range(len(key)):
+            LINE += f"{step_dict[key[k]]:<{intervals[0][k]}}"
+        LINE += divider
 
-    # ----------------------------------------------------------------- output
-    def _emit(self, text: str):
-        if self.fout is not None:
-            print(text, file=self.fout)
-            self.fout.flush()
-        if self.echo:
-            print(text)
-            sys.stdout.flush()
+        key = values[1]
+        for k in range(len(key)):
+            LINE += f"{float(epoch_loss_train[key[k]]):<{intervals[1][k]}.{self.length}g}"
+        LINE += divider
 
-    def print_head(self):
-        self._emit(self._format_group_line())
-        self._emit(self._format_header_line())
-        self._emit(self.separator)
+        key = values[2]
+        for k in range(len(key)):
+            LINE += f"{float(epoch_loss_valid[key[k]]):<{intervals[2][k]}.{self.length}g}"
+        
+        if lr != None:
+            LINE += divider
+            if self.log_config[keys[3]][0].lower() == 'lr':
+                LINE += f"{lr:<{intervals[3][0]}.4g}"
+            else:
+                LINE += f"{lr:<{intervals[3][0]}.{self.length}g}"
+        print(LINE, file=self.fout)
+        self.fout.flush()
+        print(LINE)
 
-    def _fmt(self, v, w: int, is_step: bool) -> str:
-        if v is None:
-            return f"{'-':<{w}}"
-        if is_step:
-            if isinstance(v, float):
-                return f"{v:<{w}.1f}"
-            return f"{v!s:<{w}}"
-        try:
-            return f"{float(v):<{w}.{self.sig}g}"
-        except (TypeError, ValueError):
-            return f"{v!s:<{w}}"
-
-    def print_row(self, *values: Dict[str, object]):
-        """One dict per group, in the order of ``groups``. Missing keys print '-'."""
-        if len(values) != len(self.groups):
-            raise ValueError(f"expected {len(self.groups)} dicts, got {len(values)}")
-        line = f"{date():<{self.date_width}}"
-        parts = []
-        for gi, ((g, cols), vals) in enumerate(zip(self.groups.items(), values)):
-            s = "".join(self._fmt(vals.get(c), w, gi == 0) for c, w in zip(cols, self._widths[g]))
-            parts.append(s)
-        line += parts[0]
-        for s in parts[1:]:
-            line += self.divider + s
-        self._emit(line)
-
-    def message(self, *lines: str):
-        for l in lines:
-            self._emit(l)
-
-    def rule(self):
-        self._emit(self.separator)

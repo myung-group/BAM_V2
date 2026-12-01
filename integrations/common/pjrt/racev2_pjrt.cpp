@@ -4,6 +4,7 @@
 #include <dlfcn.h>
 
 #include <algorithm>
+#include <cmath>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -24,6 +25,17 @@ std::string read_file(const std::string& path) {
   std::ostringstream ss;
   ss << f.rdbuf();
   return ss.str();
+}
+
+// Padding edges e..e_pad-1: self-loops with r = 0 spread over the padding rows n..n_pad-1 in turn (as PjrtDeviceIo.cu). They carry
+// no message and the padding rows are masked, so any padding row is exact; all on row n piled the kernels' atomics on one row.
+void spread_padding_edges(std::vector<int>& rc, std::vector<int>& sd, int n, int n_pad, int e) {
+  const int spare = n_pad > n ? n_pad - n : 1;   // the buckets have n < n_pad
+  for (size_t k = static_cast<size_t>(e); k < rc.size(); ++k) {
+    const int row = n + static_cast<int>((k - static_cast<size_t>(e)) % static_cast<size_t>(spare));
+    rc[k] = row;
+    sd[k] = row;
+  }
 }
 
 void check(const PJRT_Api* api, PJRT_Error* err, const char* what) {
@@ -68,6 +80,67 @@ void destroy_buffer(const PJRT_Api* api, PJRT_Buffer* b) {
 
 }  // namespace
 
+int pair_edge_rows(int n, int e, const int* species, const int* rc, const int* sd, const double* rvec, bool pairing,
+                   std::vector<int>& uidx, std::vector<int>& urep) {
+  constexpr double kTol = 1e-6;   // A, as PjrtEdgePairs: a reverse edge has -v up to rounding, images differ by lattice vectors
+  std::vector<int> partner(static_cast<size_t>(std::max(e, 0)), -1);
+  if (pairing && e > 0) {
+    std::vector<std::pair<uint64_t, int>> keys;   // (min * n + max, edge) of the edges of one species
+    keys.reserve(static_cast<size_t>(e));
+    for (int k = 0; k < e; ++k) {
+      const int r = rc[k], s = sd[k];
+      if (r < 0 || s < 0 || r >= n || s >= n || species[r] != species[s]) continue;
+      keys.push_back({static_cast<uint64_t>(std::min(r, s)) * static_cast<uint64_t>(n) + static_cast<uint64_t>(std::max(r, s)), k});
+    }
+    std::sort(keys.begin(), keys.end());
+    for (size_t a = 0; a < keys.size();) {
+      size_t b = a;
+      while (b < keys.size() && keys[b].first == keys[a].first) ++b;
+      for (size_t p = a; p < b; ++p) {
+        const int ep = keys[p].second;
+        for (size_t q = a; q < b; ++q) {
+          const int eq = keys[q].second;
+          if (eq == ep || rc[eq] != sd[ep] || sd[eq] != rc[ep]) continue;
+          const double* v = rvec + 3 * static_cast<size_t>(ep);
+          const double* w = rvec + 3 * static_cast<size_t>(eq);
+          if (std::fabs(v[0] + w[0]) <= kTol && std::fabs(v[1] + w[1]) <= kTol && std::fabs(v[2] + w[2]) <= kTol) {
+            partner[ep] = eq;
+            break;
+          }
+        }
+      }
+      a = b;
+    }
+  }
+  uidx.assign(static_cast<size_t>(std::max(e, 0)), 0);
+  urep.clear();
+  std::vector<int> row(static_cast<size_t>(std::max(e, 0)), -1);
+  for (int k = 0; k < e; ++k) {
+    const int p = partner[k];
+    const bool rep = p < 0 || partner[p] != k || k < p;   // a row of its own, or the first edge of a (mutual) pair
+    if (rep) {
+      row[k] = static_cast<int>(urep.size());
+      urep.push_back(k);
+      uidx[k] = row[k];
+    } else {
+      uidx[k] = row[p];   // p < k: numbered already
+    }
+  }
+  return static_cast<int>(urep.size());
+}
+
+void pad_edge_rows(const std::vector<int>& uidx, const std::vector<int>& urep, int e, int e_pad, int u_pad, std::vector<int>& uidx_pad,
+                   std::vector<int>& urep_pad) {
+  const int u = static_cast<int>(urep.size());
+  if (e > e_pad || u > u_pad || u_pad <= 0 || e_pad <= 0) throw std::runtime_error("racev2: the shared radial rows do not fit the bucket");
+  uidx_pad.assign(static_cast<size_t>(e_pad), 0);
+  urep_pad.assign(static_cast<size_t>(u_pad), 0);
+  std::copy(uidx.begin(), uidx.begin() + e, uidx_pad.begin());
+  std::copy(urep.begin(), urep.end(), urep_pad.begin());
+  for (int k = e; k < e_pad; ++k) uidx_pad[k] = u_pad > u ? u + (k - e) % (u_pad - u) : (k - e) % u_pad;
+  for (int k = u; k < u_pad; ++k) urep_pad[k] = e_pad > e ? e + (k - u) % (e_pad - e) : (k - u) % e_pad;
+}
+
 Model::Model(const std::string& plugin_so, const std::string& export_dir, int device, bool verbose)
     : dir_(export_dir), verbose_(verbose) {
   // ---- metadata
@@ -77,6 +150,8 @@ Model::Model(const std::string& plugin_so, const std::string& export_dir, int de
   const char* tm = std::getenv("RACEV2_TIMING");
   timing_ = tm && tm[0] == '1';
   std::string cue_kernels, cue_lib, cue_dep;
+  std::string edge_tp_method;          // "edge_tp csr" (BAM_EDGE_TP=csr export), empty otherwise
+  std::vector<EdgeTpLib> edge_tp_libs; // "edge_tp_lib <file> <target>..."
   while (std::getline(meta, line)) {
     std::istringstream ls(line);
     std::string key;
@@ -85,12 +160,38 @@ Model::Model(const std::string& plugin_so, const std::string& export_dir, int de
     else if (key == "n_layers") ls >> n_layers_;
     else if (key == "atomic_numbers") { int z; while (ls >> z) z_.push_back(z); }
     else if (key == "e0") { double v; while (ls >> v) e0_.push_back(v); }
-    else if (key == "bucket") { Bucket b; ls >> b.n_pad >> b.e_pad >> b.file; buckets_.push_back(b); }
+    else if (key == "bucket") {
+      // bucket n_pad e_pad file [k_pad [u_pad]]
+      Bucket b; ls >> b.n_pad >> b.e_pad >> b.file;
+      if (ls >> b.k_pad) {
+        if (b.k_pad >= b.n_pad) b.k_pad = 0;
+        if (!(ls >> b.u_pad)) b.u_pad = 0;
+      } else {
+        b.k_pad = 0;
+      }
+      ls.clear();
+      std::string extra;
+      if ((ls >> extra) || b.u_pad < 0 || b.n_pad <= 0 || b.e_pad <= 0)
+        throw std::runtime_error("racev2: bucket line '" + line + "' of " + dir_ + " is not 'bucket n_pad e_pad file [k_pad [u_pad]]': "
+                                 "an export this runtime cannot run (newer inputs?)");
+      if (b.u_pad > 0) shared_rows_ = true;
+      buckets_.push_back(b);
+    }
     else if (key == "signature") ls >> signature;
     else if (key == "dtype") { std::string d; ls >> d; f32_ = (d == "float32"); }
+    else if (key == "halo_ffi") { int v = 0; ls >> v; halo_ffi_ = (v != 0); }
+    else if (key == "max_species") { ls >> max_species_; }
     else if (key == "cue_kernels") ls >> cue_kernels;
     else if (key == "cue_lib") ls >> cue_lib;
     else if (key == "cue_dep") ls >> cue_dep;
+    else if (key == "edge_tp") ls >> edge_tp_method;
+    else if (key == "edge_tp_lib") {
+      EdgeTpLib lb;
+      ls >> lb.file;
+      std::string t;
+      while (ls >> t) lb.targets.push_back(t);
+      edge_tp_libs.push_back(lb);
+    }
     else if (key == "staged_dims") { int d; while (ls >> d) st_dims_.push_back(d); }
     else if (key == "staged_dim_a") ls >> st_dim_a_;
     else if (key == "staged_cheb") { int c; ls >> c; st_cheb_ = c != 0; }
@@ -103,8 +204,17 @@ Model::Model(const std::string& plugin_so, const std::string& export_dir, int de
       staged_.push_back(b);
     }
   }
-  if (!staged_.empty() && st_sig != 2)
+  // staged signature 2; 3 = 2 + the receiver segments of the edge_tp csr kernels (from the prelude into every other function)
+  if (!staged_.empty() && st_sig < 2)
     throw std::runtime_error("racev2: " + dir_ + " has staged functions of an older signature; re-export it");
+  if (!staged_.empty() && st_sig > 3)
+    throw std::runtime_error("racev2: " + dir_ + " has staged functions of a newer signature (" + std::to_string(st_sig) +
+                             ") than this runtime knows (2, 3)");
+  // signature 3 (prelude also returns perm / seg_start / seg_cnt) is not wired into this runtime yet: refuse it clearly
+  if (!staged_.empty() && (st_sig == 3 || edge_tp_method == "csr"))
+    throw std::runtime_error("racev2: " + dir_ + ": staged functions with the edge_tp csr kernels (staged signature " +
+                             std::to_string(st_sig) + ") are not supported by this runtime yet; export without --staged-buckets "
+                             "or without BAM_EDGE_TP=csr");
   if (!staged_.empty() && (int) st_dims_.size() != n_layers_ + 1)
     throw std::runtime_error("racev2: staged_dims does not have n_layers + 1 entries in " + dir_);
   for (auto& b : staged_) {
@@ -126,8 +236,15 @@ Model::Model(const std::string& plugin_so, const std::string& export_dir, int de
     throw std::runtime_error("racev2: " + dir_ + " was exported with an older function signature (no n_local); "
                              "re-export it with bam_omat24/export_lammps.py");
   if (buckets_.empty() || z_.empty() || cutoff_ <= 0.0) throw std::runtime_error("racev2: bad metadata in " + dir_);
-  std::sort(buckets_.begin(), buckets_.end(),
-            [](const Bucket& a, const Bucket& b) { return a.n_pad < b.n_pad || (a.n_pad == b.n_pad && a.e_pad < b.e_pad); });
+  std::sort(buckets_.begin(), buckets_.end(), [](const Bucket& a, const Bucket& b) {
+    if (a.n_pad != b.n_pad) return a.n_pad < b.n_pad;
+    if (a.e_pad != b.e_pad) return a.e_pad < b.e_pad;
+    return a.u_pad < b.u_pad;
+  });
+  {
+    const char* pe = std::getenv("RACEV2_PAIR_EDGES");
+    pair_edges_ = !(pe && pe[0] == '0');
+  }
   compile_options_ = read_file(dir_ + "/compile_options.pb");
 
   // ---- plugin
@@ -152,20 +269,51 @@ Model::Model(const std::string& plugin_so, const std::string& export_dir, int de
   // no up-front grab of 75 % of the GPU (several ranks may share a node; LAMMPS needs little device memory);
   // RACEV2_PREALLOCATE=1 restores the XLA default
   const char* pre = std::getenv("RACEV2_PREALLOCATE");
-  PJRT_NamedValue opt;
-  std::memset(&opt, 0, sizeof(opt));
-  opt.struct_size = PJRT_NamedValue_STRUCT_SIZE;
-  static const char kPre[] = "preallocate";
-  opt.name = kPre;
-  opt.name_size = sizeof(kPre) - 1;
-  opt.type = PJRT_NamedValue_kBool;
-  opt.bool_value = pre && pre[0] == '1';
-  opt.value_size = 1;
+  PJRT_NamedValue opts[2];
+  std::memset(opts, 0, sizeof(opts));
+  size_t n_opts = 0;
+  {
+    PJRT_NamedValue& opt = opts[n_opts++];
+    opt.struct_size = PJRT_NamedValue_STRUCT_SIZE;
+    static const char kPre[] = "preallocate";
+    opt.name = kPre;
+    opt.name_size = sizeof(kPre) - 1;
+    opt.type = PJRT_NamedValue_kBool;
+    opt.bool_value = pre && pre[0] == '1';
+    opt.value_size = 1;
+  }
+  // RACEV2_MEM_FRACTION=<f in (0,1]>: limit of the XLA BFC allocator as a fraction of the total GPU memory (PJRT GPU
+  // create option "memory_fraction", the XLA_CLIENT_MEM_FRACTION of JAX). Unset: the option is not passed and the XLA
+  // default 0.75 applies, with or without preallocation. The fraction is per rank: several ranks on one GPU add up
+  // (2 ranks on 1 GPU: <= 0.45 each), and the memory outside XLA (CUDA context, cuBLAS workspace, the dsMD EdgeBuilder /
+  // neighbour buffers from the default CUDA memory pool, kept by DSMD_CUDA_POOL_KEEP) must fit in the rest.
+  if (const char* mf = std::getenv("RACEV2_MEM_FRACTION"); mf && *mf) {
+    char* end = nullptr;
+    const double f = std::strtod(mf, &end);
+    while (end && (*end == ' ' || *end == '\t')) ++end;
+    if (end == mf || (end && *end) || !std::isfinite(f) || f <= 0.0 || f > 1.0)
+      throw std::runtime_error(std::string("racev2: RACEV2_MEM_FRACTION='") + mf +
+                               "' is not a number in (0, 1] (fraction of the GPU memory for the XLA allocator, per rank)");
+    PJRT_NamedValue& opt = opts[n_opts++];
+    opt.struct_size = PJRT_NamedValue_STRUCT_SIZE;
+    static const char kMf[] = "memory_fraction";
+    opt.name = kMf;
+    opt.name_size = sizeof(kMf) - 1;
+    opt.type = PJRT_NamedValue_kFloat;
+    opt.float_value = static_cast<float>(f);
+    opt.value_size = 1;
+    if (verbose_)
+      std::fprintf(stderr, "racev2: XLA allocator memory_fraction %.3f (RACEV2_MEM_FRACTION), preallocate %d\n", f,
+                   opts[0].bool_value ? 1 : 0);
+  } else if (verbose_) {
+    std::fprintf(stderr, "racev2: XLA allocator memory_fraction default (0.75; RACEV2_MEM_FRACTION unset), preallocate %d\n",
+                 opts[0].bool_value ? 1 : 0);
+  }
   PJRT_Client_Create_Args cc;
   std::memset(&cc, 0, sizeof(cc));
   cc.struct_size = PJRT_Client_Create_Args_STRUCT_SIZE;
-  cc.create_options = &opt;
-  cc.num_options = 1;
+  cc.create_options = opts;
+  cc.num_options = n_opts;
   check(api_, api_->PJRT_Client_Create(&cc), "PJRT_Client_Create");
   client_ = cc.client;
 
@@ -178,9 +326,11 @@ Model::Model(const std::string& plugin_so, const std::string& export_dir, int de
     throw std::runtime_error("racev2: device index out of range");
   device_ = ad.addressable_devices[device];
   if (!cue_kernels.empty()) setup_cue(cue_kernels, cue_lib, cue_dep);
+  // the edge_tp kernels are registered here, before any bucket is compiled (on first use); exports without them: nothing
+  if (!edge_tp_method.empty() || !edge_tp_libs.empty()) setup_edge_tp(edge_tp_method, edge_tp_libs);
   if (verbose_)
-    std::fprintf(stderr, "racev2: %zu GPU(s), using %d; %zu buckets, cutoff %.3f A, %zu species\n",
-                 ad.num_addressable_devices, device, buckets_.size(), cutoff_, z_.size());
+    std::fprintf(stderr, "racev2: %zu GPU(s), using %d; %zu buckets%s, cutoff %.3f A, %zu species\n",
+                 ad.num_addressable_devices, device, buckets_.size(), shared_rows_ ? " (shared radial rows)" : "", cutoff_, z_.size());
 }
 
 Model::~Model() {
@@ -189,6 +339,9 @@ Model::~Model() {
     std::fprintf(stderr, "racev2 timing: %ld executions %.3f s, uploads %.3f s, downloads %.3f s\n", n_exec, t_exec,
                  t_up, t_down);
   staged_release();
+  for (auto*& p : dio_in_) { destroy_buffer(api_, p); p = nullptr; }
+  for (auto*& p : dio_out_) { destroy_buffer(api_, p); p = nullptr; }
+  dio_bucket_ = nullptr;
   for (auto& z : zeros_) destroy_buffer(api_, z.second);
   auto destroy_exe = [this](PJRT_LoadedExecutable* e) {
     if (!e) return;
@@ -301,9 +454,72 @@ void Model::setup_cue(const std::string& kernels, const std::string& lib, const 
   if (verbose_) std::fprintf(stderr, "racev2: cue kernels replayed (%d), FFI handler registered\n", replayed);
 }
 
+// Custom edge tensor-product kernels (BAM_V2 race_v2.kernels.edge_tp, export with BAM_EDGE_TP=csr): the exported HLO calls XLA FFI
+// custom-call targets of kernel libraries that the export copied next to the .mlirbc files (metadata "edge_tp csr" and one line
+// "edge_tp_lib <file> <target>..." per library; the target names are the exported XLA_FFI_Handler symbols). Every library is
+// loaded from the export directory with RTLD_LOCAL (its symbols stay private; it links cudart statically) and never unloaded
+// (the plugin keeps the handler pointers); every target is registered for CUDA with the plugin before any bucket is compiled.
+void Model::setup_edge_tp(const std::string& method, const std::vector<EdgeTpLib>& libs) {
+  if (method != "csr")
+    throw std::runtime_error("racev2: " + dir_ + " asks for the edge tensor-product kernels '" + method +
+                             "' (metadata line edge_tp); this runtime knows only 'csr'");
+  if (libs.empty())
+    throw std::runtime_error("racev2: " + dir_ + " was exported with BAM_EDGE_TP=csr but its metadata names no kernel library "
+                             "(no edge_tp_lib line); re-export it");
+  std::string names;
+  for (const auto& lb : libs) {
+    if (lb.file.empty() || lb.file.find('/') != std::string::npos)
+      throw std::runtime_error("racev2: " + dir_ + ": edge_tp_lib '" + lb.file + "' is not a file name in the export directory");
+    if (lb.targets.empty())
+      throw std::runtime_error("racev2: " + dir_ + ": edge_tp_lib " + lb.file + " lists no FFI targets; re-export it");
+    const std::string path = dir_ + "/" + lb.file;
+    void* h = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (!h)
+      throw std::runtime_error("racev2: cannot load the edge tensor-product kernel library " + path + " (export with BAM_EDGE_TP=csr): " +
+                               dlerror());
+    for (const auto& t : lb.targets) {
+      dlerror();
+      void* handler = dlsym(h, t.c_str());
+      if (!handler)
+        throw std::runtime_error("racev2: the FFI target " + t + " named by the metadata of " + dir_ + " is missing from " + path +
+                                 " (library and export do not match; re-export with BAM_EDGE_TP=csr)");
+      register_ffi_quiet(t.c_str(), handler);
+      ++edge_tp_n_targets_;
+    }
+    names += (names.empty() ? "" : ", ") + lb.file;
+  }
+  edge_tp_csr_ = true;
+  if (verbose_)
+    std::fprintf(stderr, "racev2: edge tensor-product kernels csr: %d FFI targets of %zu libraries registered (%s)\n",
+                 edge_tp_n_targets_, libs.size(), names.c_str());
+}
+
+void Model::register_ffi(const char* target, void* xla_ffi_handler) {
+  register_ffi_quiet(target, xla_ffi_handler);
+  if (verbose_) std::fprintf(stderr, "racev2: FFI handler %s registered\n", target);
+}
+
+void Model::register_ffi_quiet(const char* target, void* xla_ffi_handler) {
+  const PJRT_Extension_Base* ext = api_->extension_start;
+  while (ext && ext->type != PJRT_Extension_Type_FFI) ext = ext->next;
+  if (!ext) throw std::runtime_error("racev2: the PJRT plugin has no FFI extension");
+  const auto* ffi = reinterpret_cast<const PJRT_FFI_Extension*>(ext);
+  static const char kPlatform[] = "CUDA";
+  PJRT_FFI_Register_Handler_Args r;
+  std::memset(&r, 0, sizeof(r));
+  r.struct_size = PJRT_FFI_Register_Handler_Args_STRUCT_SIZE;
+  r.target_name = target;
+  r.target_name_size = std::strlen(target);
+  r.handler = xla_ffi_handler;
+  r.platform_name = kPlatform;
+  r.platform_name_size = sizeof(kPlatform) - 1;
+  check(api_, ffi->register_handler(&r), (std::string("PJRT FFI register handler ") + target).c_str());
+}
+
 void Model::compile(Bucket& b) {
   b.exe = compile_file(b.file);
-  if (verbose_) std::fprintf(stderr, "racev2: compiled bucket n_pad %d e_pad %d\n", b.n_pad, b.e_pad);
+  if (verbose_) std::fprintf(stderr, "racev2: compiled bucket n_pad %d e_pad %d k_pad %d u_pad %d\n", b.n_pad, b.e_pad, b.k_pad ? b.k_pad : b.n_pad,
+                             b.u_pad);
 }
 
 PJRT_LoadedExecutable* Model::compile_file(const std::string& file) {
@@ -327,26 +543,34 @@ PJRT_LoadedExecutable* Model::compile_file(const std::string& file) {
   return ca.executable;
 }
 
-Bucket& Model::bucket_for(int n, int e) {
+Bucket& Model::bucket_for(int n, int e, int n_local, int u) {
   for (auto& b : buckets_)
-    if (n < b.n_pad && e <= b.e_pad) return b;
+    if (n < b.n_pad && e <= b.e_pad && (b.k_pad == 0 || n_local <= b.k_pad) && (b.u_pad == 0 || u <= b.u_pad)) return b;
   std::ostringstream ss;
-  ss << "racev2: no exported bucket fits " << n << " atoms / " << e << " edges (largest " << buckets_.back().n_pad
-     << " / " << buckets_.back().e_pad << "); export a larger bucket";
+  ss << "racev2: no exported bucket fits " << n << " atoms (" << n_local << " owned) / " << e << " edges";
+  if (shared_rows_) ss << " / " << u << " shared radial rows";
+  ss << " (largest " << buckets_.back().n_pad << " / " << buckets_.back().e_pad;
+  if (shared_rows_) ss << " / " << buckets_.back().u_pad;
+  ss << "); export a larger bucket";
   throw std::runtime_error(ss.str());
 }
 
 double Model::compute(int n, int e, int n_local, const int* species, const int* receivers, const int* senders,
                       const double* rvec, std::vector<double>& e_atom, std::vector<double>& dEdr) {
-  Bucket& b = bucket_for(n, e);
-  std::vector<int> sp(b.n_pad, 0), rc(b.e_pad, n), sd(b.e_pad, n);
+  std::vector<int> uidx, urep, ui, ur;
+  last_rows_ = shared_rows_ ? pair_edge_rows(n, e, species, receivers, senders, rvec, pair_edges_, uidx, urep) : 0;
+  Bucket& b = bucket_for(n, e, n_local, last_rows_);
+  if (b.u_pad > 0) pad_edge_rows(uidx, urep, e, b.e_pad, b.u_pad, ui, ur);
+  std::vector<int> sp(b.n_pad, n > 0 ? species[0] : 0), rc(b.e_pad, n), sd(b.e_pad, n);   // padding rows: the species of atom 0
   std::vector<double> rv(3 * static_cast<size_t>(b.e_pad), 0.0);
   std::copy(species, species + n, sp.begin());
   std::copy(receivers, receivers + e, rc.begin());
   std::copy(senders, senders + e, sd.begin());
+  spread_padding_edges(rc, sd, n, b.n_pad, e);
   std::copy(rvec, rvec + 3 * static_cast<size_t>(e), rv.begin());
   std::vector<double> ea, g;
-  double et = compute_padded(b.n_pad, b.e_pad, n, e, n_local, sp.data(), rc.data(), sd.data(), rv.data(), ea, g);
+  double et = compute_padded(b.n_pad, b.e_pad, n, e, n_local, sp.data(), rc.data(), sd.data(), rv.data(), ea, g, b.u_pad,
+                             b.u_pad ? ui.data() : nullptr, b.u_pad ? ur.data() : nullptr);
   e_atom.assign(ea.begin(), ea.begin() + n);
   dEdr.assign(g.begin(), g.begin() + 3 * static_cast<size_t>(e));
   return et;
@@ -354,12 +578,16 @@ double Model::compute(int n, int e, int n_local, const int* species, const int* 
 
 double Model::compute_padded(int n_pad, int e_pad, int n, int e, int n_local, const int* species, const int* receivers,
                              const int* senders, const double* rvec, std::vector<double>& e_atom_pad,
-                             std::vector<double>& dEdr_pad) {
+                             std::vector<double>& dEdr_pad, int u_pad, const int* uidx, const int* urep) {
   Bucket* bp = nullptr;
   for (auto& b : buckets_)
-    if (b.n_pad == n_pad && b.e_pad == e_pad) bp = &b;
+    if (b.n_pad == n_pad && b.e_pad == e_pad && b.u_pad == u_pad) bp = &b;
   if (!bp) throw std::runtime_error("racev2: no bucket of this exact size");
+  if (u_pad > 0 && (!uidx || !urep))
+    throw std::runtime_error("racev2: this bucket takes shared radial rows: uidx[e_pad] and urep[u_pad] are required");
+  const bool fresh = !bp->exe;       // the first call of a bucket compiles: left out of the timing
   if (!bp->exe) compile(*bp);
+  const auto tm0 = std::chrono::steady_clock::now();
 
   // ---- inputs -> device
   struct In {
@@ -377,6 +605,10 @@ double Model::compute_padded(int n_pad, int e_pad, int n, int e, int n_local, co
       {senders, PJRT_Buffer_Type_S32, {e_pad}},       {rv_data, ftype, {e_pad, 3}},
       {&n32, PJRT_Buffer_Type_S32, {}},               {&e32, PJRT_Buffer_Type_S32, {}},
       {&l32, PJRT_Buffer_Type_S32, {}}};
+  if (u_pad > 0) {
+    ins.push_back({uidx, PJRT_Buffer_Type_S32, {e_pad}});
+    ins.push_back({urep, PJRT_Buffer_Type_S32, {u_pad}});
+  }
   std::vector<PJRT_Buffer*> args(ins.size(), nullptr);
   for (size_t k = 0; k < ins.size(); ++k) {
     PJRT_Client_BufferFromHostBuffer_Args h;
@@ -394,6 +626,7 @@ double Model::compute_padded(int n_pad, int e_pad, int n, int e, int n_local, co
     args[k] = h.buffer;
   }
 
+  const auto tm1 = std::chrono::steady_clock::now();
   // ---- execute
   PJRT_Buffer* outs[3] = {nullptr, nullptr, nullptr};
   PJRT_Buffer* const* arg_list[1] = {args.data()};
@@ -415,6 +648,7 @@ double Model::compute_padded(int n_pad, int e_pad, int n, int e, int n_local, co
   check(api_, api_->PJRT_LoadedExecutable_Execute(&ex), "Execute");
   await_and_destroy(api_, done[0], "execute");
   for (auto* a : args) destroy_buffer(api_, a);
+  const auto tm2 = std::chrono::steady_clock::now();
 
   // ---- outputs -> host
   double et = 0.0;
@@ -445,6 +679,13 @@ double Model::compute_padded(int n_pad, int e_pad, int n, int e, int n_local, co
     et = et32;
     std::copy(ea32.begin(), ea32.end(), e_atom_pad.begin());
     std::copy(g32.begin(), g32.end(), dEdr_pad.begin());
+  }
+  if (timing_ && !fresh) {
+    const auto tm3 = std::chrono::steady_clock::now();
+    t_up += std::chrono::duration<double>(tm1 - tm0).count();
+    t_exec += std::chrono::duration<double>(tm2 - tm1).count();
+    t_down += std::chrono::duration<double>(tm3 - tm2).count();
+    ++n_exec;
   }
   return et;
 }
@@ -543,7 +784,84 @@ std::vector<PJRT_Buffer*> Model::run(PJRT_LoadedExecutable* exe, const std::vect
   return outs;
 }
 
+// ---------------------------------------------------------------- device-resident inputs and outputs
+Model::DeviceArrays Model::device_inputs(int n, int e, int n_local, int u) {
+  Bucket& b = bucket_for(n, e, n_local, u);
+  if (&b != dio_bucket_) {     // input arrays of this bucket: allocated once, written in place by the caller every call
+    for (auto*& p : dio_in_) { destroy_buffer(api_, p); p = nullptr; }
+    const double up0 = t_up;
+    std::vector<int32_t> zi(std::max({b.n_pad, b.e_pad, b.u_pad}), 0);
+    std::vector<double> zf(3 * static_cast<size_t>(b.e_pad), 0.0);
+    dio_in_[0] = upload(zi.data(), PJRT_Buffer_Type_S32, {b.n_pad});
+    dio_in_[1] = upload(zi.data(), PJRT_Buffer_Type_S32, {b.e_pad});
+    dio_in_[2] = upload(zi.data(), PJRT_Buffer_Type_S32, {b.e_pad});
+    dio_in_[3] = upload_f(zf.data(), {b.e_pad, 3});
+    if (b.u_pad > 0) {
+      dio_in_[4] = upload(zi.data(), PJRT_Buffer_Type_S32, {b.e_pad});   // uidx
+      dio_in_[5] = upload(zi.data(), PJRT_Buffer_Type_S32, {b.u_pad});   // urep
+    }
+    // The caller writes into these arrays with its own kernels right away: wait until the uploads of the zeros are really
+    // on the device. BufferFromHostBuffer only promises that the host array is no longer needed; without this wait the
+    // pending copy could land AFTER the caller's kernel and overwrite one input array of the first call with zeros
+    // (seen as a wrong first step in about 1 run in 15).
+    for (PJRT_Buffer* buf : dio_in_) {
+      if (!buf) continue;
+      PJRT_Buffer_ReadyEvent_Args r;
+      std::memset(&r, 0, sizeof(r));
+      r.struct_size = PJRT_Buffer_ReadyEvent_Args_STRUCT_SIZE;
+      r.buffer = buf;
+      check(api_, api_->PJRT_Buffer_ReadyEvent(&r), "Buffer_ReadyEvent");
+      await_and_destroy(api_, r.event, "buffer ready");
+    }
+    t_up = up0;                // set-up, not a per-step cost
+    dio_bucket_ = &b;
+  }
+  DeviceArrays d;
+  d.n_pad = b.n_pad;
+  d.e_pad = b.e_pad;
+  d.species = device_ptr(dio_in_[0]);
+  d.receivers = device_ptr(dio_in_[1]);
+  d.senders = device_ptr(dio_in_[2]);
+  d.rvec = device_ptr(dio_in_[3]);
+  if (b.u_pad > 0) {
+    d.u_pad = b.u_pad;
+    d.uidx = device_ptr(dio_in_[4]);
+    d.urep = device_ptr(dio_in_[5]);
+  }
+  return d;
+}
+
+double Model::device_execute(int n, int e, int n_local, void** e_atom, void** dEdr, int u) {
+  Bucket& b = bucket_for(n, e, n_local, u);
+  if (&b != dio_bucket_) throw std::runtime_error("racev2: device_execute without device_inputs of the same sizes");
+  for (auto*& p : dio_out_) { destroy_buffer(api_, p); p = nullptr; }
+  const bool fresh = !b.exe;
+  if (!b.exe) compile(b);
+  const double exec0 = t_exec, up0 = t_up, down0 = t_down;
+  const long n0 = n_exec;
+  const int32_t n32 = n, e32 = e, l32 = n_local;
+  std::vector<PJRT_Buffer*> args = {dio_in_[0], dio_in_[1], dio_in_[2], dio_in_[3],
+                                    upload(&n32, PJRT_Buffer_Type_S32, {}), upload(&e32, PJRT_Buffer_Type_S32, {}),
+                                    upload(&l32, PJRT_Buffer_Type_S32, {})};
+  if (b.u_pad > 0) {         // shared radial rows: uidx, urep after n_local
+    args.push_back(dio_in_[4]);
+    args.push_back(dio_in_[5]);
+  }
+  auto outs = run(b.exe, args, 3);
+  for (int k = 4; k < 7; ++k) destroy_buffer(api_, args[k]);
+  double et = 0.0;
+  download_f(outs[0], &et, 1);
+  destroy_buffer(api_, outs[0]);
+  dio_out_[0] = outs[1];
+  dio_out_[1] = outs[2];
+  *e_atom = device_ptr(outs[1]);
+  *dEdr = device_ptr(outs[2]);
+  if (fresh || !timing_) { t_exec = exec0; t_up = up0; t_down = down0; n_exec = n0; }   // as compute_padded: the compiling call is left out
+  return et;
+}
+
 void Model::staged_release() {
+
   for (auto* b : st_graph_) destroy_buffer(api_, b);
   for (auto* b : st_hs_) destroy_buffer(api_, b);
   for (auto& v : st_resbuf_)
@@ -553,9 +871,10 @@ void Model::staged_release() {
   destroy_buffer(api_, st_cta_);
   destroy_buffer(api_, st_ctrv_);
   destroy_buffer(api_, st_ctadd_);
+  destroy_buffer(api_, st_ct_);
   st_graph_.clear();
   st_hs_.clear();
-  st_a_ = st_cta_ = st_ctrv_ = st_ctadd_ = nullptr;
+  st_a_ = st_cta_ = st_ctrv_ = st_ctadd_ = st_ct_ = nullptr;
   sb_ = nullptr;
 }
 
@@ -581,6 +900,7 @@ void Model::staged_begin(int n, int e, int n_local, const int* species, const in
   std::copy(species, species + n, sp.begin());
   std::copy(receivers, receivers + e, rc.begin());
   std::copy(senders, senders + e, sd.begin());
+  spread_padding_edges(rc, sd, n, np, e);
   std::copy(rvec, rvec + 3 * static_cast<size_t>(e), rv.begin());
   const int32_t n32 = n, e32 = e, l32 = n_local;
   st_graph_ = {upload(sp.data(), PJRT_Buffer_Type_S32, {np}), upload(rc.data(), PJRT_Buffer_Type_S32, {ep}),
@@ -671,6 +991,76 @@ void Model::staged_layer_vjp(int i, const double* ct_h_new, std::vector<double>&
   download_f(outs[0], ct_h_prev.data(), ct_h_prev.size());
   destroy_buffer(api_, outs[0]);
   if (use_pp) st_ctadd_ = outs[1];          // cotangent of h_{i-1}: added in the vjp of layer i-1
+  else { destroy_buffer(api_, outs[1]); st_ctadd_ = nullptr; }
+  st_cta_ = outs[2];
+  st_ctrv_ = outs[3];
+}
+
+// ---------------------------------------------------------------- device-resident staged variant
+void* Model::device_ptr(PJRT_Buffer* b) {
+  PJRT_Buffer_OpaqueDeviceMemoryDataPointer_Args a;
+  std::memset(&a, 0, sizeof(a));
+  a.struct_size = PJRT_Buffer_OpaqueDeviceMemoryDataPointer_Args_STRUCT_SIZE;
+  a.buffer = b;
+  check(api_, api_->PJRT_Buffer_OpaqueDeviceMemoryDataPointer(&a), "OpaqueDeviceMemoryDataPointer");
+  return a.device_memory_ptr;
+}
+
+double Model::staged_prelude_dev() {
+  auto outs = run(sb_->prelude, st_graph_, 3);
+  destroy_buffer(api_, st_hs_[0]);
+  st_hs_[0] = outs[0];                               // h_0 stays on the device
+  double e = 0.0;
+  download_f(outs[2], &e, 1);
+  destroy_buffer(api_, outs[2]);
+  st_a_ = outs[1];
+  return e;
+}
+
+double Model::staged_layer_dev(int i) {
+  PJRT_Buffer* hpp = (st_cheb_ && i >= 2) ? st_hs_[i - 1] : st_dummy_;
+  std::vector<PJRT_Buffer*> args = {st_hs_[i], hpp, st_a_};
+  args.insert(args.end(), st_graph_.begin(), st_graph_.end());
+  auto outs = st_res_ ? run(sb_->layer_fwdres[i], args, 2 + st_res_counts_[i]) : run(sb_->layer[i], args, 2);
+  if (st_res_) st_resbuf_[i].assign(outs.begin() + 2, outs.end());
+  destroy_buffer(api_, st_hs_[i + 1]);
+  st_hs_[i + 1] = outs[0];                           // h_{i+1} stays on the device
+  double e = 0.0;
+  download_f(outs[1], &e, 1);
+  destroy_buffer(api_, outs[1]);
+  return e;
+}
+
+void* Model::staged_h_ptr(int i) { return device_ptr(st_hs_[i]); }
+void* Model::staged_ct_ptr() { return st_ct_ ? device_ptr(st_ct_) : nullptr; }
+
+void Model::staged_layer_vjp_dev(int i) {
+  const int64_t np = sb_->n_pad, ep = sb_->e_pad;
+  const bool use_pp = st_cheb_ && i >= 2;
+  PJRT_Buffer* hpp = use_pp ? st_hs_[i - 1] : st_dummy_;
+  PJRT_Buffer* ct = st_ct_ ? st_ct_ : zeros(np, st_dims_[i + 1]);   // the last layer's output feeds nothing
+  PJRT_Buffer* add = st_ctadd_ ? st_ctadd_ : zeros(np, st_dims_[i]);
+  PJRT_Buffer* cta = st_cta_ ? st_cta_ : zeros(np, st_dim_a_);
+  PJRT_Buffer* ctrv = st_ctrv_ ? st_ctrv_ : zeros(ep, 3);
+  std::vector<PJRT_Buffer*> args;
+  if (st_res_) {
+    args = st_resbuf_[i];
+  } else {
+    args = {st_hs_[i], hpp, st_a_};
+    args.insert(args.end(), st_graph_.begin(), st_graph_.end());
+  }
+  args.insert(args.end(), {ct, add, cta, ctrv});
+  auto outs = run(st_res_ ? sb_->layer_bwdres[i] : sb_->layer_vjp[i], args, 4);
+  if (st_res_) {
+    for (auto* b : st_resbuf_[i]) destroy_buffer(api_, b);
+    st_resbuf_[i].clear();
+  }
+  destroy_buffer(api_, st_ct_);
+  destroy_buffer(api_, st_ctadd_);
+  destroy_buffer(api_, st_cta_);
+  destroy_buffer(api_, st_ctrv_);
+  st_ct_ = outs[0];                                  // cotangent of h_i, to be reverse-exchanged in place
+  if (use_pp) st_ctadd_ = outs[1];
   else { destroy_buffer(api_, outs[1]); st_ctadd_ = nullptr; }
   st_cta_ = outs[2];
   st_ctrv_ = outs[3];

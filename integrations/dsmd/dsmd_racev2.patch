@@ -1,0 +1,81 @@
+diff -ruN a/CMakeLists.txt b/CMakeLists.txt
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -370,6 +370,7 @@
+         target_sources(deepscalemd PRIVATE src/EdgeBuilder.cu src/MLIPStep.cu src/MLIPReplica.cpp src/MLIPKspaceHost.cpp)
+         message(STATUS "DeepScaleMD: LibTorch MLIP backend enabled (Torch ${Torch_VERSION}, ${Torch_DIR})")
+     endif()
++    include(cmake/racev2.cmake)   # RACE v2 (BAM_V2): backend hooks + PJRT backend (ENABLE_PJRT), all in added files
+ 
+     # With an NCCL-enabled dsDecompX the multi-rank PME charge-grid sum runs on the device (NCCL
+     # allreduce on the PME stream) instead of through pinned host memory and MPI. Turn it off at
+diff -ruN a/MLIP_tools/mlip_convert/adapters/__init__.py b/MLIP_tools/mlip_convert/adapters/__init__.py
+--- a/MLIP_tools/mlip_convert/adapters/__init__.py
++++ b/MLIP_tools/mlip_convert/adapters/__init__.py
+@@ -9,6 +9,7 @@
+ import torch
+ 
+ from .base import MLIPAdapter
++from .racev2 import RACEV2_BUILDERS   # RACE v2 (BAM_V2): racev2, racev2_script (race_v2_torch is imported only when built)
+ from .toy_mp import ToyMPAdapter
+ from .toy_pair import ToyPairAdapter
+ 
+@@ -191,6 +192,7 @@
+     "esen": _build_esen,
+     "orb": _build_orb,
+     "so3lr": _build_so3lr,
++    **RACEV2_BUILDERS,
+ }
+ 
+ # Settings that only some models have (cli: --composition, --charge, --spin), passed to their builder as keyword arguments.
+diff -ruN a/MLIP_tools/mlip_python/adapters/__init__.py b/MLIP_tools/mlip_python/adapters/__init__.py
+--- a/MLIP_tools/mlip_python/adapters/__init__.py
++++ b/MLIP_tools/mlip_python/adapters/__init__.py
+@@ -17,6 +17,7 @@
+ from .nequip import NequIPAdapter
+ from .orb import ORBAdapter
+ from .painn import PaiNNAdapter
++from .racev2 import RACEV2_ADAPTERS          # RACE v2 (BAM_V2): racev2, race_v2_torch, racev2_jax, race_v2
+ from .sevennet import SevenNetAdapter
+ from .uma import UMAAdapter
+ 
+@@ -51,4 +52,5 @@
+     "painn":       PaiNNAdapter,
+     "schnetpack":  PaiNNAdapter,
+     "quip":        GAPAdapter,
++    **RACEV2_ADAPTERS,
+ }
+diff -ruN a/src/MLIPBackendFactory.cpp b/src/MLIPBackendFactory.cpp
+--- a/src/MLIPBackendFactory.cpp
++++ b/src/MLIPBackendFactory.cpp
+@@ -3,6 +3,9 @@
+ #ifdef DSMD_WITH_LIBTORCH
+ #include "LibTorchBackend.h"
+ #endif
++#ifdef DSMD_WITH_RACEV2
++#include "racev2/BackendHooks.h"   // RACE v2 additions: mlip_backend pjrt, edge order, debug dumps (cmake/racev2.cmake)
++#endif
+ 
+ #include <stdexcept>
+ #include <string>
+@@ -17,6 +20,9 @@
+ 
+ void validate_mlip_config(const MLIPConfig& cfg) {
+     const std::string backend = effective_backend(cfg);
++#ifdef DSMD_WITH_RACEV2
++    if (racev2_hooks::validate(cfg)) return;
++#endif
+     if (backend == "ase") {
+         // optional here (Python guesses the elements of the types without it), but an entry that is given has to be an element
+         for (int z : cfg.type_to_z) {
+@@ -62,7 +68,9 @@
+     }
+     // validate_mlip_config accepts 'libtorch' and 'pytorch' only in a build with LibTorch support. One class serves both: they
+     // differ in the runner (TorchScript / AOTI file, or the Python wrapper) that the model folder's metadata chooses.
+-#ifdef DSMD_WITH_LIBTORCH
++#if defined(DSMD_WITH_RACEV2)
++    return racev2_hooks::create(cfg);   // LibTorchBackend or PjrtBackend, set up by src/racev2/BackendHooks.cpp
++#elif defined(DSMD_WITH_LIBTORCH)
+     return std::make_unique<LibTorchBackend>(cfg);
+ #else
+     throw std::runtime_error("mlip_backend '" + effective_backend(cfg) + "' needs a build with LibTorch support");

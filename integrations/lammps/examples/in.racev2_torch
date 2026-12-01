@@ -1,0 +1,41 @@
+# RACE v2 in LAMMPS, race_v2_torch under torch.compile (pair_style racev2/torch, embedded Python), 1 MPI rank, units real.
+#   lmp_racev2 -in in.racev2_torch -var data <file.data> -var model <model folder (mlip_convert --backend pytorch)> \
+#              -var z "<atomic number per atom type>" [-var dt 0.5] [-var steps 100] [-var mode md|gate] [-var sync 1]
+# mode md   : NVT (velocity Verlet + Langevin 300 K, damp 100 fs), thermo output every 10 steps
+# sync 1    : also fix race/sync (optional: force download overlapped with fix langevin; measured no gain, README.md)
+# mode gate : forces of the initial configuration (run 0) -> forces.dump (id fx fy fz, %.17g), energy -> energy0.txt
+# PYTHONPATH must hold <kit>/python, <dsMD with the RACE v2 kit>/MLIP_tools and <BAM_V2>/race_v2_torch (README.md).
+variable        dt index 0.5
+variable        steps index 100
+variable        mode index md
+variable        sync index 0
+units           real
+atom_style      atomic
+atom_modify     map array
+boundary        p p p
+newton          on
+read_data       ${data}
+pair_style      racev2/torch ${model} order il128
+pair_coeff      * * ${z}
+# as dsMD: skin 1 A, neighbour list rebuilt every 10 steps (the edges r < cutoff are selected on the GPU every step)
+neighbor        1.0 bin
+neigh_modify    every 10 delay 0 check no
+if "${mode} == gate" then &
+  "dump d all custom 1 forces.dump id fx fy fz" &
+  "dump_modify d sort id format float %.17g" &
+  "thermo_style custom step pe" &
+  "thermo_modify format float %.17g" &
+  "run 0" &
+  "print '$(pe:%.17g)' file energy0.txt" &
+  "quit 0"
+velocity        all create 300.0 4928459 mom yes rot no dist gaussian
+fix             1 all nve
+fix             2 all langevin 300.0 300.0 100.0 48279
+# optional, must be the last fix with post_force (after langevin)
+if "${sync} == 1" then "fix 3 all race/sync"
+timestep        ${dt}
+thermo_style    custom step temp pe etotal
+thermo          10
+run             ${steps}
+# quit: skips the slow shutdown of the embedded Python (torch inductor worker processes) at the end of the run
+quit 0

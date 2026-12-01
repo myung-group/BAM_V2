@@ -312,46 +312,11 @@ def main():
 
 
 def ase_calculator(ckpt_path, x64: bool = True, core_exclusion=True, **kw):
-    """ASE calculator on a Predictor (energy, forces, stress, and charges for RACE_LR): for MD, relaxations with a
-    variable cell and geometry scans.  The Atoms object carries info['charge'] / ['spin'] / fragment data under the
-    config's key names.  Stress: Voigt (6,) in eV/Å^3 with the ASE sign, for a periodic model and a cell periodic in all
-    three directions; otherwise asking for it raises PropertyNotImplementedError.
-
-    Defaults of the calculator (2026-11-24), so that a benchmark script that only calls it gets one definition of the
-    model for every task:
-      * x64=True: float64, also for a float32-trained checkpoint (the thermal conductivity needs it: kappa SRME 0.229
-        in float64, 0.861 in float32 for RACE v2.0, docs/inference_precision.md).  x64=False: the training precision.
-      * core_exclusion=True: on (resolve_core_exclusion: BAM_CORE_EXCLUSION if set, else the checkpoint's own
-        specification, else the table of the v2.1 training data for a RACE checkpoint).  False: off; a dict: that
-        specification.
-    A Predictor given instead of a path is used as it is (both arguments are ignored)."""
-    from ase.calculators.calculator import Calculator, PropertyNotImplementedError, all_changes
-
-    pred = ckpt_path if isinstance(ckpt_path, Predictor) else Predictor(ckpt_path, x64=x64,
-                                                                        core_exclusion=core_exclusion, **kw)
-
-    class RACECalculator(Calculator):
-        implemented_properties = ['energy', 'free_energy', 'forces', 'stress', 'charges']
-
-        def __init__(self):
-            super().__init__()
-            self.predictor = pred
-
-        def calculate(self, atoms=None, properties=('energy',), system_changes=all_changes):
-            super().calculate(atoms, properties, system_changes)
-            a = self.atoms.copy()
-            a.info.update(atoms.info)
-            e, f, s = pred.predict([a], stress=True)
-            self.results = {'energy': float(e[0]), 'free_energy': float(e[0]), 'forces': f[0]}
-            if np.all(np.isfinite(s[0])):
-                self.results['stress'] = s[0]
-            elif 'stress' in properties:
-                raise PropertyNotImplementedError(
-                    'stress needs a model built with periodic true and a cell periodic in all three directions')
-            if 'charges' in properties:
-                self.results['charges'] = pred.charges([a])[0]
-
-    return RACECalculator()
+    """Kept name (2026-11-30) for ``race_v2.calculator.RACEv2Calculator(ckpt_path, backend='jax', ...)``: the ASE
+    calculator (energy, forces, stress, and charges for RACE_LR) is defined there only, with its defaults (float64 and
+    the core exclusion on).  A Predictor given instead of a path is used as it is (both arguments are ignored)."""
+    from race_v2.calculator import RACEv2Calculator
+    return RACEv2Calculator(ckpt_path, backend='jax', x64=x64, core_exclusion=core_exclusion, **kw)
 
 
 if __name__ == '__main__':

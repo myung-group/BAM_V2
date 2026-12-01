@@ -18,6 +18,7 @@ with edge vector  r_ij = x_j - (x_i + Sij . cell)  (= x_j - x_i + S . cell for t
 from __future__ import annotations
 
 import math
+import os
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import torch
@@ -219,6 +220,39 @@ class SpeciesGroups:
         self.counts = [int(c) for c in counts.tolist()]
 
 
+def _cached_index(owner, name: str, build, device) -> torch.Tensor:
+    """Column index tensor of a layout change (built once per device): x.index_select(1, idx) replaces a chain of
+    per-irrep slices / reshapes / transposes / cat by one operator (and one autograd node)."""
+    cache = owner.__dict__.setdefault("_icache", {})
+    key = (name, device)
+    idx = cache.get(key)
+    if idx is None:
+        idx = torch.as_tensor(build(), dtype=torch.long, device=device)
+        cache[key] = idx
+    return idx
+
+
+# EquivariantLinear in eval mode: "auto" (default: "pad" up to RACEV2_TORCH_PAD_MAX nodes, else "rows"), "pad" (all blocks in one batched product, blocks padded to the largest 2l+1), "perm" (one gather, one matrix
+# product per block, one gather), "rows" (per-block slices), "bmm", "ref" (reference implementation)
+_LINEAR_MODE = os.environ.get("RACEV2_TORCH_LINEAR", "auto")
+_PAD_MAX_NODES = int(os.environ.get("RACEV2_TORCH_PAD_MAX", "2048"))   # measured: pad wins at 1,404 atoms, loses at 3,328
+
+
+class _FusedLinear(torch.autograd.Function):
+    """EquivariantLinear as one autograd node (inference): the forward runs without graph recording, the backward is
+    the transposed blocks (first derivatives with respect to x only; the weights get no gradient)."""
+
+    @staticmethod
+    def forward(ctx, x, lin, species, groups):
+        ctx.lin, ctx.groups = lin, groups
+        return lin._apply_blocks(x, species, groups)
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx, gy):
+        return ctx.lin._apply_blocks_t(gy, ctx.groups), None, None, None
+
+
 class EquivariantLinear(nn.Module):
     """race_v2/linear_nnx.Linear (+ e3nn_jax.FunctionalLinear) in the mul_ir layout.
 
@@ -285,6 +319,240 @@ class EquivariantLinear(nn.Module):
                     self.register_parameter(name, nn.Parameter(torch.zeros(shape, dtype=torch.float64)))
                     self.biases.append((o, name))
         self._in_slices = self.irreps_in.slices()
+        self._out_slices = self.irreps_out.slices()
+        self._wcache: Dict = {}
+
+    fused = True     # eval mode: cached block weights (path weight and low-rank / species products folded in), one
+    #                  matmul per block, one autograd node per call (False or training: the reference implementation)
+
+    def _block_weight(self, k: int, z: Optional[int], transposed: bool, ref: torch.Tensor) -> torch.Tensor:
+        """Block k as the right factor of x[n * (2l+1), mul_in] @ W: (mul_in, mul_out), or its transpose for the
+        backward pass; path weight included. Cached per dtype / device."""
+        key = (k, z, transposed, ref.dtype, ref.device)
+        w = self._wcache.get(key)
+        if w is None:
+            _, _, name, pw, rank = self.instructions[k]
+            with torch.no_grad():
+                w = self.weight(name) if z is None else self.species_weight(name, rank, z)
+                w = (pw * w).to(dtype=ref.dtype, device=ref.device)
+                w = (w.t() if transposed else w).contiguous()
+            self._wcache[key] = w
+        return w
+
+    def _block(self, k: int, xb: torch.Tensor, groups, transposed: bool) -> torch.Tensor:
+        # one matrix product per block (and species): rows = (node, m component), [n, mul, d] -> [n * d, mul]
+        n, mul, d = xb.shape
+        if self.num_indexed is not None:
+            xb = xb[groups.perm]
+        if _LINEAR_MODE == "bmm":       # W [out, in] @ x [n, in, d] (batched product; fewer operator calls)
+            if self.num_indexed is None:
+                return torch.matmul(self._block_weight(k, None, not transposed, xb), xb)
+            parts, off = [], 0
+            for z, cnt in zip(groups.species, groups.counts):
+                parts.append(torch.matmul(self._block_weight(k, z, not transposed, xb), xb[off:off + cnt]))
+                off += cnt
+            return torch.cat(parts, dim=0)[groups.inv]
+        rows = xb.reshape(n, mul) if d == 1 else xb.transpose(1, 2).reshape(n * d, mul)
+        if self.num_indexed is None:
+            y = rows @ self._block_weight(k, None, transposed, xb)
+        else:
+            parts, off = [], 0
+            for z, cnt in zip(groups.species, groups.counts):
+                parts.append(rows[off * d:(off + cnt) * d] @ self._block_weight(k, z, transposed, xb))
+                off += cnt
+            y = torch.cat(parts, dim=0)
+        y = y.reshape(n, -1, 1) if d == 1 else y.reshape(n, d, -1).transpose(1, 2)
+        return y if self.num_indexed is None else y[groups.inv]
+
+    # ---- gather-based paths ("perm", "pad"): layout of one direction (forward: in -> out, transposed: out -> in)
+    def _plan(self, transposed: bool):
+        """Per instruction k: (source offset, source mul, target offset, target mul, 2l+1) in the direction asked for,
+        whether every source / target block has exactly one instruction (one-to-one), source / target dimensions."""
+        key = "_plan_t" if transposed else "_plan_f"
+        plan = self.__dict__.get(key)
+        if plan is None:
+            blocks = []
+            for (i, o, name, pw, rank) in self.instructions:
+                mi, li, _ = self.irreps_in[i]
+                mo = self.irreps_out[o][0]
+                a, c = self._in_slices[i][0], self._out_slices[o][0]
+                blocks.append((c, mo, a, mi, 2 * li + 1) if transposed else (a, mi, c, mo, 2 * li + 1))
+            n_tgt = len(self.irreps_in) if transposed else len(self.irreps_out)
+            tgt = [(ins[0] if transposed else ins[1]) for ins in self.instructions]
+            one_to_one = sorted(tgt) == list(range(n_tgt))
+            uniform = len({(b[1], b[3]) for b in blocks}) == 1
+            dim_tgt = self.irreps_in.dim if transposed else self.irreps_out.dim
+            plan = (blocks, one_to_one, uniform, dim_tgt)
+            self.__dict__[key] = plan
+        return plan
+
+    def _bias_row(self, ref: torch.Tensor) -> Optional[torch.Tensor]:
+        """Biases as one row over the output layout ([dim_out], or [n_species, dim_out] for an indexed linear)."""
+        if not self.biases:
+            return None
+        key = ("bias", ref.dtype, ref.device)
+        b = self._wcache.get(key)
+        if b is None:
+            with torch.no_grad():
+                shape = (self.irreps_out.dim,) if self.num_indexed is None else (self.num_indexed, self.irreps_out.dim)
+                b = torch.zeros(shape, dtype=ref.dtype, device=ref.device)
+                for o, name in self.biases:
+                    c, d = self._out_slices[o]
+                    b[..., c:d] = getattr(self, name).to(dtype=ref.dtype, device=ref.device)
+            self._wcache[key] = b
+        return b
+
+    def _padded_weight(self, z: Optional[int], transposed: bool, ref: torch.Tensor, ms: int, mt: int) -> torch.Tensor:
+        """Block weights of one direction stacked [K, ms, mt], smaller blocks zero padded."""
+        key = ("stack", z, transposed, ref.dtype, ref.device)
+        w = self._wcache.get(key)
+        if w is None:
+            w = torch.zeros(len(self.instructions), ms, mt, dtype=ref.dtype, device=ref.device)
+            for k in range(len(self.instructions)):
+                wk = self._block_weight(k, z, transposed, ref)
+                w[k, :wk.shape[0], :wk.shape[1]] = wk
+            self._wcache[key] = w
+        return w
+
+    def _apply_pad(self, x: torch.Tensor, groups, transposed: bool) -> torch.Tensor:
+        """All blocks in one batched matrix product (one per species for an indexed linear): rows (node, m) with
+        m < dmax = largest 2l+1, channels padded to the largest multiplicities.  Padding rows / channels read column 0;
+        their results are multiplied by zero weights or never read back."""
+        blocks, one_to_one, _, dim_tgt = self._plan(transposed)
+        n, kb = x.shape[0], len(blocks)
+        ms, mt = max(b[1] for b in blocks), max(b[3] for b in blocks)
+        dmax = max(b[4] for b in blocks)
+        tag = "t" if transposed else "f"
+        gi = _cached_index(self, "pad_in_" + tag, lambda: [(a + u * d + m) if (m < d and u < mk) else 0 for m in range(dmax)
+                                                           for (a, mk, _, _, d) in blocks for u in range(ms)], x.device)
+
+        def pairs():          # (flat position in the padded product, target column) of every real output value
+            src, tgt = [], []
+            for k, (_, _, c, mk, d) in enumerate(blocks):
+                for w in range(mk):
+                    for m in range(d):
+                        src.append((m * kb + k) * mt + w)
+                        tgt.append(c + w * d + m)
+            return src, tgt
+
+        def inverse():
+            src, tgt = pairs()
+            inv = [0] * dim_tgt
+            for q, t in zip(src, tgt):
+                inv[t] = q
+            return inv
+        indexed = self.num_indexed is not None
+        xg = x.index_select(1, gi) if not indexed else x.index_select(0, groups.perm).index_select(1, gi)
+        xg = xg.view(n, dmax, kb, ms).permute(2, 0, 1, 3).reshape(kb, n * dmax, ms)
+        if not indexed:
+            y = torch.bmm(xg, self._padded_weight(None, transposed, x, ms, mt))                 # [kb, n * dmax, mt]
+        else:
+            sub, off = [], 0
+            for z, cnt in zip(groups.species, groups.counts):
+                sub.append(torch.bmm(xg[:, off * dmax:(off + cnt) * dmax], self._padded_weight(z, transposed, x, ms, mt)))
+                off += cnt
+            y = torch.cat(sub, dim=1)
+        y = y.view(kb, n, dmax, mt).permute(1, 2, 0, 3).reshape(n, dmax * kb * mt)
+        if one_to_one:
+            out = y.index_select(1, _cached_index(self, "pad_out_" + tag, inverse, x.device))
+        else:
+            out = x.new_zeros(n, dim_tgt).index_add_(
+                1, _cached_index(self, "pad_tgt_" + tag, lambda: pairs()[1], x.device),
+                y.index_select(1, _cached_index(self, "pad_src_" + tag, lambda: pairs()[0], x.device)))
+        return out.index_select(0, groups.inv) if indexed else out
+
+    def _apply_perm(self, x: torch.Tensor, groups, transposed: bool) -> torch.Tensor:
+        """One gather into the (m, channel) layout of every block, one matrix product per block (and species), one
+        gather (or index_add when blocks share / miss a target) back."""
+        blocks, one_to_one, _, dim_tgt = self._plan(transposed)
+        n = x.shape[0]
+        tag = "t" if transposed else "f"
+        gi = _cached_index(self, "perm_in_" + tag, lambda: [a + u * d + m for (a, ms, _, _, d) in blocks
+                                                            for m in range(d) for u in range(ms)], x.device)
+
+        def positions():      # target column of every column of the concatenated products
+            pos = []
+            for (_, _, c, mt, d) in blocks:
+                pos += [c + w * d + m for m in range(d) for w in range(mt)]
+            return pos
+
+        def inverse():
+            pos = positions()
+            inv = [0] * dim_tgt
+            for q, t in enumerate(pos):
+                inv[t] = q
+            return inv
+        indexed = self.num_indexed is not None
+        xg = x.index_select(1, gi) if not indexed else x.index_select(0, groups.perm).index_select(1, gi)
+        parts = xg.split([b[1] * b[4] for b in blocks], dim=1)
+        ys = []
+        for k, (_, ms, _, mt, d) in enumerate(blocks):
+            rows = parts[k].reshape(n * d, ms)
+            if not indexed:
+                y = rows @ self._block_weight(k, None, transposed, x)
+            else:
+                sub, off = [], 0
+                for z, cnt in zip(groups.species, groups.counts):
+                    sub.append(rows[off * d:(off + cnt) * d] @ self._block_weight(k, z, transposed, x))
+                    off += cnt
+                y = torch.cat(sub, dim=0)
+            ys.append(y.view(n, d * mt))
+        ycat = torch.cat(ys, dim=1) if len(ys) > 1 else ys[0]
+        if one_to_one:
+            out = ycat.index_select(1, _cached_index(self, "perm_out_" + tag, inverse, x.device))
+        else:
+            out = x.new_zeros(n, dim_tgt).index_add_(1, _cached_index(self, "perm_pos_" + tag, positions, x.device), ycat)
+        return out.index_select(0, groups.inv) if indexed else out
+
+    def _gather_mode(self, n: int) -> Optional[str]:
+        if _LINEAR_MODE not in ("auto", "pad", "perm") or not self.instructions:
+            return None
+        if _LINEAR_MODE == "pad" or (_LINEAR_MODE == "auto" and n <= _PAD_MAX_NODES):
+            return "pad"
+        return "perm" if _LINEAR_MODE == "perm" else None      # auto on a large system: per-block products ("rows")
+
+    def _apply_blocks(self, x: torch.Tensor, species, groups) -> torch.Tensor:
+        n = x.shape[0]
+        if self.num_indexed is not None and groups is None:
+            groups = SpeciesGroups(species)
+        mode = self._gather_mode(n)
+        if mode is not None:
+            y = self._apply_pad(x, groups, False) if mode == "pad" else self._apply_perm(x, groups, False)
+            b = self._bias_row(x)
+            if b is not None:
+                y = y + (b if self.num_indexed is None else b.index_select(0, species))
+            return y
+        outs: List[Optional[torch.Tensor]] = [None] * len(self.irreps_out)
+        for k, (i, o, name, pw, rank) in enumerate(self.instructions):
+            a, b = self._in_slices[i]
+            mi, li, _ = self.irreps_in[i]
+            y = self._block(k, x[:, a:b].reshape(n, mi, 2 * li + 1), groups, False)
+            outs[o] = y if outs[o] is None else outs[o] + y
+        for o, name in self.biases:
+            bvec = getattr(self, name).to(dtype=x.dtype, device=x.device)
+            y = bvec.view(1, -1, 1) if self.num_indexed is None else bvec[species].unsqueeze(-1)
+            outs[o] = y.expand(n, -1, -1) if outs[o] is None else outs[o] + y
+        chunks = []
+        for o, (mo, lo, _) in enumerate(self.irreps_out):
+            chunks.append(x.new_zeros(n, mo * (2 * lo + 1)) if outs[o] is None else outs[o].reshape(n, mo * (2 * lo + 1)))
+        return torch.cat(chunks, dim=-1) if chunks else x.new_zeros(n, 0)
+
+    def _apply_blocks_t(self, gy: torch.Tensor, groups) -> torch.Tensor:
+        """Gradient with respect to x from the gradient with respect to the output."""
+        n = gy.shape[0]
+        mode = self._gather_mode(n)
+        if mode is not None:
+            return self._apply_pad(gy, groups, True) if mode == "pad" else self._apply_perm(gy, groups, True)
+        gin: List[Optional[torch.Tensor]] = [None] * len(self.irreps_in)
+        for k, (i, o, name, pw, rank) in enumerate(self.instructions):
+            c, d = self._out_slices[o]
+            mo, lo, _ = self.irreps_out[o]
+            g = self._block(k, gy[:, c:d].reshape(n, mo, 2 * lo + 1), groups, True)
+            gin[i] = g if gin[i] is None else gin[i] + g
+        chunks = []
+        for i, (mi, li, _) in enumerate(self.irreps_in):
+            chunks.append(gy.new_zeros(n, mi * (2 * li + 1)) if gin[i] is None else gin[i].reshape(n, mi * (2 * li + 1)))
+        return torch.cat(chunks, dim=-1) if chunks else gy.new_zeros(n, 0)
 
     def species_weight(self, name: str, rank: Optional[int], z: int) -> torch.Tensor:
         """W[z] (mul_in, mul_out) of an indexed block (models.linear.Linear._get_weight)."""
@@ -311,17 +579,22 @@ class EquivariantLinear(nn.Module):
                 raise ValueError("indexed linear needs species")
             if groups is None:
                 groups = SpeciesGroups(species)
+        if self.fused and _LINEAR_MODE != "ref" and not self.training:
+            if x.requires_grad:
+                return _FusedLinear.apply(x, self, species, groups)
+            return self._apply_blocks(x, species, groups)
         for i, o, name, pw, rank in self.instructions:
             a, b = self._in_slices[i]
             mi, li, _ = self.irreps_in[i]
             xb = x[:, a:b].reshape(n, mi, 2 * li + 1)
             if self.num_indexed is None:
-                y = pw * torch.einsum("uw,nui->nwi", self.weight(name), xb)
+                y = pw * torch.matmul(xb.transpose(1, 2), self.weight(name)).transpose(1, 2)      # "uw,nui->nwi"
             else:
                 xs = xb[groups.perm]
                 parts, off = [], 0
                 for z, cnt in zip(groups.species, groups.counts):
-                    parts.append(torch.einsum("uw,nui->nwi", self.species_weight(name, rank, z), xs[off:off + cnt]))
+                    parts.append(torch.matmul(xs[off:off + cnt].transpose(1, 2), self.species_weight(name, rank, z))
+                                 .transpose(1, 2))                                        # "uw,nui->nwi"
                     off += cnt
                 y = pw * torch.cat(parts, dim=0)[groups.inv]
             outs[o] = y if outs[o] is None else outs[o] + y
@@ -370,6 +643,13 @@ def separated_layer_norm(x: torch.Tensor, irreps: Irreps, eps: float = 1e-6) -> 
     non-scalar blocks share one RMS."""
     n = x.shape[0]
     sl = irreps.slices()
+    scal = [k for k, (mul, l, p) in enumerate(irreps) if l == 0 and p == 1]
+    if scal == [0] and len(irreps) > 1:      # one 0e block first, then the non-scalar blocks: two pieces instead of one per irrep
+        ns = sl[0][1]
+        xs, xv = x.split([ns, x.shape[1] - ns], dim=1)
+        xc = xs - torch.mean(xs, dim=-1, keepdim=True)
+        return torch.cat([xc * torch.rsqrt(torch.mean(xc * xc, dim=-1, keepdim=True) + eps),
+                          xv * torch.rsqrt(torch.mean(xv * xv, dim=-1, keepdim=True) + eps)], dim=-1)
     xi_s = x.new_zeros(n, 1)
     cnt = 0
     for (mul, l, p), (a, b) in zip(irreps, sl):
@@ -535,15 +815,44 @@ class CueEdgeTensorProduct(nn.Module):
         self._out_sl = [(a, b, m, 2 * l + 1) for (a, b), (m, l, _) in zip(self.irreps_out.slices(), self.irreps_out)]
 
     def forward(self, x: torch.Tensor, sh: torch.Tensor, w: torch.Tensor, senders: torch.Tensor,
-                receivers: torch.Tensor, n_nodes: int) -> torch.Tensor:
+                receivers: torch.Tensor, n_nodes: int, raw: bool = False) -> torch.Tensor:
+        """raw: the kernel's own output layout (one segment (2l+1, channels) per path), no gather back."""
         n = x.shape[0]
         # mul_ir (mul, 2l+1) per block -> cue ir_mul (2l+1, mul)
-        xi = torch.cat([x[:, a:b].reshape(n, m, d).transpose(1, 2).reshape(n, m * d) for a, b, m, d in self._in_sl],
-                       dim=-1)
+        gi = _cached_index(self, "in", lambda: [a + u * d + i for a, b, m, d in self._in_sl for i in range(d)
+                                                for u in range(m)], x.device)
+        xi = x.index_select(1, gi)
         shape = torch.empty((n_nodes, 0), device=x.device)
         (out,) = self.poly([w, xi, sh], {1: senders}, {0: shape}, {0: receivers})
-        return torch.cat([out[:, a:b].reshape(n_nodes, d, m).transpose(1, 2).reshape(n_nodes, m * d)
-                          for a, b, m, d in self._out_sl], dim=-1)
+        return out if raw else self.gather_out(out)
+
+    def gather_out(self, out: torch.Tensor) -> torch.Tensor:
+        """The kernel's raw output layout -> the e3nn layout (what forward(raw=False) returns)."""
+        go = _cached_index(self, "out", lambda: [a + i * m + u for a, b, m, d in self._out_sl for u in range(m)
+                                                 for i in range(d)], out.device)
+        return out.index_select(1, go)
+
+
+class _FusedChannelProduct(torch.autograd.Function):
+    """y[n, c, :] = (m[n, c, :] outer x[n, c, :]).flatten() @ w  with w [D * D, Q]: every CG path of
+    ChannelwiseProduct in one matrix product.  The outer products (n * c * D * D values) are not kept for the
+    backward pass: it is written out, from m, x and the incoming gradient (first derivatives only)."""
+
+    @staticmethod
+    def forward(ctx, m, x, w):
+        ctx.save_for_backward(m, x, w)
+        n, c, d = m.shape
+        return (m.unsqueeze(-1) * x.unsqueeze(-2)).reshape(n, c, d * d) @ w
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx, gy):
+        m, x, w = ctx.saved_tensors
+        n, c, d = m.shape
+        t = (gy @ w.t()).reshape(n, c, d, d)                      # dE / d(outer product)
+        gm = torch.matmul(t, x.unsqueeze(-1)).squeeze(-1)
+        gx = torch.matmul(m.unsqueeze(-2), t).squeeze(-2)
+        return gm, gx, None
 
 
 class ChannelwiseProduct(nn.Module):
@@ -576,7 +885,57 @@ class ChannelwiseProduct(nn.Module):
             self.blocks.append((entries, 2 * l3 + 1))
         self._sl = self.irreps.slices()
 
+    fused = True     # one matrix product for all CG paths (False: one einsum per path, the reference implementation)
+
+    def _fused_matrix(self) -> torch.Tensor:
+        """All CG paths as one matrix [D * D, Q]: row = (component of m) * D + (component of x) in the concatenated
+        per-irrep layout (D = sum of 2l+1), column = the output components in block / path / m3 order."""
+        w = getattr(self, "_cg_fused", None)
+        if w is None:
+            dims = [(b - a) // self.mul for a, b in self._sl]
+            off = [sum(dims[:i]) for i in range(len(dims))]
+            big = sum(dims)
+            q_tot = sum(len(entries) * d3 for entries, d3 in self.blocks)
+            w = torch.zeros(big * big, q_tot, dtype=torch.float64)
+            q = 0
+            for entries, d3 in self.blocks:
+                for i1, i2, name in entries:
+                    cg = getattr(self, name).detach().cpu().to(torch.float64)       # [d1, d2, d3]
+                    rows = ((off[i1] + torch.arange(dims[i1]))[:, None] * big + (off[i2] + torch.arange(dims[i2]))[None, :])
+                    w[rows.reshape(-1), q:q + d3] = cg.reshape(-1, d3)
+                    q += d3
+            self._cg_fused = w
+            self._cg_fused_cast = {}
+        return w
+
+    def _forward_fused(self, m: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+        n, c = m.shape[0], self.mul
+        key = (m.dtype, m.device)
+        w = self._fused_matrix()
+        wc = self._cg_fused_cast.get(key)
+        if wc is None:
+            wc = w.to(device=m.device, dtype=m.dtype)
+            self._cg_fused_cast[key] = wc
+        gi = _cached_index(self, "in", lambda: [a + u * ((b - a) // c) + i for u in range(c) for a, b in self._sl
+                                                for i in range((b - a) // c)], m.device)
+        q_tot = w.shape[1]
+
+        def out_index():       # (n, c, Q) flat -> per block (n, c, n_paths * d3), channel-major
+            idx, q = [], 0
+            for entries, d3 in self.blocks:
+                width = len(entries) * d3
+                idx += [u * q_tot + q + j for u in range(c) for j in range(width)]
+                q += width
+            return idx
+        go = _cached_index(self, "out", out_index, m.device)
+        mc = m.index_select(1, gi).view(n, c, -1)                                                  # (n, c, D)
+        xc = x.index_select(1, gi).view(n, c, -1)
+        y = _FusedChannelProduct.apply(mc, xc, wc)                                                 # (n, c, Q)
+        return y.reshape(n, c * q_tot).index_select(1, go)
+
     def forward(self, m: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+        if self.fused:
+            return self._forward_fused(m, x)
         n, c = m.shape[0], self.mul
         mb = [m[:, a:b].reshape(n, c, (b - a) // c) for a, b in self._sl]
         xb = [x[:, a:b].reshape(n, c, (b - a) // c) for a, b in self._sl]
@@ -586,6 +945,16 @@ class ChannelwiseProduct(nn.Module):
                   for i1, i2, name in entries]
             out.append(torch.stack(ys, dim=2).reshape(n, -1))            # (n, c, n_paths, d3) -> channel-major
         return torch.cat(out, dim=-1)
+
+
+def _irrep_channels(irreps: Irreps):
+    """One (mul, l, p) = (1, l, p) entry per channel of the mul_ir layout, in order."""
+    return [(1, l, p) for mul, l, p in irreps for _ in range(mul)]
+
+
+def _irrep_channel_offsets(irreps: Irreps):
+    """Index of every channel in the (num_irreps,) per-channel arrays (same order as _irrep_channels)."""
+    return list(range(sum(mul for mul, _, _ in irreps)))
 
 
 def _expand_per_irrep(gamma: torch.Tensor, irreps: Irreps) -> torch.Tensor:
@@ -685,19 +1054,39 @@ class RACEConvolution(nn.Module):
         self.readout = EquivariantLinear(ro_irreps, "0e", biases=True)
         self.act = NormalizedSiLU()
 
-    def aggregate(self, features, sh, radial_basis, senders, receivers, edge_chunk: int = 0):
+    # ---- fast node path (cue kernel, update bilinear, inference, above RACEV2_TORCH_NODE_FAST_MIN nodes, default 4096;
+    # RACEV2_TORCH_NODE_FAST=0 switches it off). Measured in dsMD, float32, embedded Python, off -> on: 3,328 atoms 99 -> 111 ms
+    # (slower), 6,500 atoms 173 -> 129, 11,232 atoms 286 -> 205, 17,836 atoms 451 -> 321 ms: the kernel output and the channel products stay in the kernel layout and the linears read the path
+    # segments (script.NodeFastTS). The same numbers as the reference branch up to rounding.
+    def use_node_fast(self, n: int) -> bool:
+        return (os.environ.get("RACEV2_TORCH_NODE_FAST", "1") == "1" and self.update == 'bilinear' and not self.training
+                and isinstance(self.tp, CueEdgeTensorProduct) and n > int(os.environ.get("RACEV2_TORCH_NODE_FAST_MIN", "4096")))
+
+    def node_fast(self, ref: torch.Tensor):
+        key = (ref.dtype, ref.device)
+        cache = self.__dict__.setdefault("_node_fast_cache", {})
+        mod = cache.get(key)
+        if mod is None:
+            from .script import NodeFastTS          # here: script imports this module
+            mod = NodeFastTS(self).to(device=ref.device, dtype=ref.dtype).eval()
+            cache[key] = mod
+        return mod
+
+    def aggregate(self, features, sh, radial_basis, senders, receivers, edge_chunk: int = 0, raw: bool = False):
         """m_i = (1 / <N>) sum_j R(r_ij) (W_1 h_j (x) Y(r_ij)) (message_norm avg); with the species embedding as
-        input this is the atomic basis A_i."""
+        input this is the atomic basis A_i.  raw (cue kernel): the kernel's output layout."""
         if self.radial_scale is not None:
             radial_basis = radial_basis * self.radial_scale_t.to(radial_basis.dtype)[None, :]
         node_in = self.linear_1(features)
         n = features.shape[0]
 
         def run(rb, y, s, r, h):
+            if raw:
+                return self.tp(h, y, self.radial_mlp(rb), s, r, n, raw=True)
             return self.tp(h, y, self.radial_mlp(rb), s, r, n)
 
         e = senders.shape[0]
-        if edge_chunk and e > edge_chunk and not isinstance(self.tp, CueEdgeTensorProduct):
+        if edge_chunk and e > edge_chunk:       # also the fused cue kernel: its radial weights (E x n_weights) per chunk
             from torch.utils.checkpoint import checkpoint
             agg = None
             for a in range(0, e, edge_chunk):
@@ -709,21 +1098,51 @@ class RACEConvolution(nn.Module):
             agg = run(radial_basis, sh, senders, receivers, node_in)
         return agg / self.avg_n_neighbors
 
-    def forward(self, features, x_feats, species, groups, sh, radial_basis, senders, receivers,
-                prev_features=None, edge_chunk: int = 0):
-        m = self.aggregate(features, sh, radial_basis, senders, receivers, edge_chunk)
-        m = self.linear_m(m)
-        prod = self.xprod(m, x_feats)
-        delta = self.linear_2(prod) + self.skip(features, species, groups)
+    def aggregate_shared(self, features, sh, radial_basis, senders, receivers, edge_chunk: int = 0):
+        """The aggregate of this layer for the input features, once, in the two layouts its users read: (e3nn layout =
+        aggregate(...), the layout forward reads for the same input: the kernel's raw layout on the fast node path, else the
+        same tensor). Layer 0 with the species embedding as input: the first is the atomic basis A_i, the second the layer's
+        own message (forward(..., agg=...)), so the edge kernel, the radial MLP and their backward run once, not twice. The
+        same numbers: the gather to the e3nn layout commutes with the chunk sum and the 1/<N> scaling."""
+        if self.use_node_fast(features.shape[0]):
+            raw = self.aggregate(features, sh, radial_basis, senders, receivers, edge_chunk, raw=True)
+            return self.tp.gather_out(raw), raw
+        agg = self.aggregate(features, sh, radial_basis, senders, receivers, edge_chunk)
+        return agg, agg
+
+    def update_delta(self, delta: torch.Tensor) -> torch.Tensor:
+        """The update after linear_2 + skip: bilinear term (update bilinear) and the per-channel layer scale. Node-wise:
+        also used on the owned rows only by the layer-exchange adapter."""
         if self.update == 'bilinear':
             n, h = delta.shape[0], self.bl_half
             zn = delta * torch.rsqrt(torch.mean(delta * delta, dim=-1, keepdim=True) + 1e-6)     # _rms_normalize
-            blocks = [zn[:, a:b].reshape(n, 2 * h, (b - a) // (2 * h)) for a, b in self._out_slices]
-            za = torch.cat([blk[:, :h].reshape(n, -1) for blk in blocks], dim=-1)
-            zb = torch.cat([blk[:, h:].reshape(n, -1) for blk in blocks], dim=-1)
+            ia = _cached_index(self, "bl_a", lambda: [a + u * ((b - a) // (2 * h)) + i for a, b in self._out_slices
+                                                      for u in range(h) for i in range((b - a) // (2 * h))], zn.device)
+            ib = _cached_index(self, "bl_b", lambda: [a + (u + h) * ((b - a) // (2 * h)) + i for a, b in self._out_slices
+                                                      for u in range(h) for i in range((b - a) // (2 * h))], zn.device)
+            za = zn.index_select(1, ia)
+            zb = zn.index_select(1, ib)
             delta = delta + self.bl_gain * self.linear_bl(self.blprod(za, zb))
         if self.gamma is not None:
-            delta = delta * _expand_per_irrep(self.gamma, self.output_irreps)[None, :]
+            ig = _cached_index(self, "gamma", lambda: [off for off, (mul, l, _) in zip(
+                _irrep_channel_offsets(self.output_irreps), _irrep_channels(self.output_irreps)) for _ in range(2 * l + 1)],
+                delta.device)
+            delta = delta * self.gamma.index_select(0, ig)[None, :]
+        return delta
+
+    def forward(self, features, x_feats, species, groups, sh, radial_basis, senders, receivers,
+                prev_features=None, edge_chunk: int = 0, agg=None):
+        """agg: this layer's aggregate of these features, already computed (aggregate_shared(...)[1]), or None."""
+        if self.use_node_fast(features.shape[0]):
+            raw = agg if agg is not None else self.aggregate(features, sh, radial_basis, senders, receivers, edge_chunk,
+                                                             raw=True)
+            delta = self.node_fast(raw)(raw, x_feats, self.skip(features, species, groups))
+        else:
+            m = agg if agg is not None else self.aggregate(features, sh, radial_basis, senders, receivers, edge_chunk)
+            m = self.linear_m(m)
+            prod = self.xprod(m, x_feats)
+            delta = self.linear_2(prod) + self.skip(features, species, groups)
+            delta = self.update_delta(delta)
         if prev_features is not None and self.input_irreps == self.output_irreps:
             new_features = 2.0 * delta - prev_features
         else:
@@ -829,6 +1248,7 @@ class RACEv2(nn.Module):
             self.set_core_exclusion(hp['core_r_in'], float(hp.get('core_width', 0.1)))
         self.edge_chunk = 0                     # > 0: edge tensor products in chunks with recomputation (memory)
         self.tp_kernel = 'torch'                # use_tp_kernel('cue'): fused cuEquivariance edge kernel
+        self.remat_layers = False               # True: every layer is recomputed in the backward pass (memory)
 
     # ----------------------------------------------------------------------------------------------- I/O
     @classmethod
@@ -974,10 +1394,13 @@ class RACEv2(nn.Module):
             e_rep = 0.5 * torch.zeros(n, dtype=dtype, device=r_feat.device).index_add(0, receivers, e_edge)
             outputs.append(e_rep)
         groups = SpeciesGroups(species)
-        atomic_basis = self.layers[0].aggregate(features, sh, radial_basis, senders, receivers, self.edge_chunk)
+        # the atomic basis A_i is layer 0's aggregate of the species embedding, i.e. also layer 0's own message: computed
+        # once (agg0, read by layer_step 0 when its input is these features), so its edge kernel / radial MLP and their
+        # backward run once instead of twice
+        atomic_basis, agg0 = self.layers[0].aggregate_shared(features, sh, radial_basis, senders, receivers, self.edge_chunk)
         return dict(features=features, radial_basis=radial_basis, sh=sh, species=species, groups=groups,
                     senders=senders, receivers=receivers, r_norm=r_norm, shell_env=shell_env,
-                    atomic_basis=atomic_basis, outputs=outputs, x_feats=None, s_core=s_core,
+                    atomic_basis=atomic_basis, agg0=agg0, outputs=outputs, x_feats=None, s_core=s_core,
                     layer_parts={"node": [], "x": [], "f": []})
 
     def x_features(self, ctx: Dict, i: int) -> torch.Tensor:
@@ -994,10 +1417,23 @@ class RACEv2(nn.Module):
         prev_features: input features of layer i-1 (Chebyshev residual, i >= 2), else None."""
         layer = self.layers[i]
         sp, groups = ctx['species'], ctx['groups']
+        # layer 0 on the species embedding: its aggregate is the one prelude computed for the atomic basis
+        agg = ctx.pop('agg0', None) if i == 0 and features is ctx['features'] else None
         x_feats = self.x_features(ctx, i)
         e_f = self.f_readouts[i](sp, features, groups)[:, 0]
-        e_node, features = layer(features, x_feats, sp, groups, ctx['sh'], ctx['radial_basis'], ctx['senders'],
-                                 ctx['receivers'], prev_features=prev_features, edge_chunk=self.edge_chunk)
+        if self.remat_layers and features.requires_grad:
+            # the layer is computed without keeping its intermediate arrays and computed again in the backward pass
+            # (as BAM_REMAT_LAYERS=1 of the JAX model): about half the device memory, one more forward pass per layer
+            from torch.utils.checkpoint import checkpoint
+            snd, rcv, chunk = ctx['senders'], ctx['receivers'], self.edge_chunk
+
+            def run(f, x, y, rb, pf):
+                return layer(f, x, sp, groups, y, rb, snd, rcv, prev_features=pf, edge_chunk=chunk, agg=agg)
+            e_node, features = checkpoint(run, features, x_feats, ctx['sh'], ctx['radial_basis'], prev_features,
+                                          use_reentrant=False)
+        else:
+            e_node, features = layer(features, x_feats, sp, groups, ctx['sh'], ctx['radial_basis'], ctx['senders'],
+                                     ctx['receivers'], prev_features=prev_features, edge_chunk=self.edge_chunk, agg=agg)
         e_x = self.x_readouts[i](sp, x_feats, groups)[:, 0]
         e_node = e_node[:, 0]
         gain = 1.0

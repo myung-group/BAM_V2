@@ -54,7 +54,7 @@ export code, and the results obtained with it.
 |---|---|---|
 | `race_v2/` | the python package: `models`, `data`, `training`, `inference`, `eval`, `export` | the RACE v2 model and everything that trains and runs it (JAX) |
 | `race_v2_torch/` | PyTorch inference port, see its [README](race_v2_torch/README.md) | to use a trained model without JAX: it converts a JAX checkpoint and gives an ASE calculator. Inference only, no training |
-| `lammps/` | C++ sources of `pair_style race`, the runtime wrapper, a build script and the third-party headers they need | to run molecular dynamics of large systems in LAMMPS. The model is exported once (`race_v2/export/lammps.py`) and then runs from C++ without Python |
+| `integrations/` | drop-in kits for a stock DeepScaleMD and a stock LAMMPS source: added files, a small patch (dsMD) and an install script each; LAMMPS `pair_style race` (JAX export, C++) and `racev2/torch`, see [integrations/README.md](integrations/README.md) | to run molecular dynamics of large systems with the fast kernels. The model is exported once (`race_v2/export/lammps.py`) or converted for torch, then runs inside the MD code (`lammps/` now only points there) |
 | `scripts/` | launchers and helpers: `train`, `eval` (Matbench Discovery, uncertainty, benchmarks), `data` | the commands that produced the results in `docs/results`, kept so that they can be repeated |
 | `configs/` | representative training configs, see [configs/README.md](configs/README.md) | one config per workflow that was actually run (small-data recipe, MPtrj, OMat24 pretraining, fine-tuning, OMol25) |
 | `docs/` | the reports under `docs/results/`, the methods summary and the usage documents | results and methods; working notes are not kept on `main` |
@@ -232,12 +232,16 @@ the WBM / κ structures falls below r_in (which would make the two settings diff
 calculator gets float64 and the core exclusion without any environment variable:
 
 ```python
-from race_v2.inference.predict import ase_calculator        # JAX
-atoms.calc = ase_calculator('ckpt.pkl')                      # x64=True, core_exclusion=True
-from race_v2_torch.calculator import RACEv2Calculator       # PyTorch port (pip install, or PYTHONPATH=<repo>/race_v2_torch)
-atoms.calc = RACEv2Calculator('model.pt', device='cuda')    # dtype='float64', core_exclusion=True
+from race_v2 import RACEv2Calculator                         # one class for both backends (2026-11-30)
+atoms.calc = RACEv2Calculator('ckpt.pkl')                    # JAX, the default backend; dtype='float64', core_exclusion=True
+atoms.calc = RACEv2Calculator('model.pt')                    # a .pt file -> PyTorch port (or backend='torch'); same defaults
 ```
 
+- The backend is JAX unless the model is a `.pt` / `.pth` file or `backend='torch'` is given. The class imports the chosen
+  backend only, so the same script runs in an environment with only JAX or only PyTorch (there: the repository on
+  `PYTHONPATH`).
+- `race_v2.inference.predict.ase_calculator(ckpt)` is a kept name for `RACEv2Calculator(ckpt, backend='jax')`;
+  `race_v2_torch.calculator.RACEv2Calculator` is the PyTorch class the `torch` backend runs.
 - Both return energy, forces and stress (Voigt, eV/Å³, ASE sign), so variable-cell relaxations and NPT run with either.
 - float64 is the default because the thermal conductivity needs it (κ SRME of v2.0: 0.229 in float64, 0.861 in
   float32). `x64=False` / `dtype='float32'` give the training precision.
@@ -306,9 +310,12 @@ Matbench Discovery models. Equations, tables and figures: [docs/RACEv2_methods_s
   surface data from the training distribution (AUROC 0.96) but does not identify the WBM structures with large
   errors.
 - **LAMMPS** (`pair_style race`, experimental): the model is exported to StableHLO and run from C++ without Python.
-  One GPU (`mode owner`) or several ranks with per-layer halo exchange (`mode halo`). Build:
-  `bash lammps/build_lammps.sh <LAMMPS source> <build dir> [mpi|serial]`.
+  One GPU (`mode owner`) or several ranks with per-layer halo exchange (`mode halo`). Install into a stock LAMMPS and
+  build: [integrations/lammps/README.md](integrations/lammps/README.md) (also `pair_style racev2/torch`).
 - **PyTorch port** (`race_v2_torch`): converts a JAX checkpoint and runs inference in float64 without JAX.
+- **DeepScaleMD inference kernels** (`race_v2/kernels`, inference only): custom CUDA kernels for the edge tensor product,
+  the node products and the radial MLP, shared by the JAX export and the `torch.compile` path of `race_v2_torch`.
+  Knobs, defaults and the dsMD export command: [docs/dsmd_speedup.md](docs/dsmd_speedup.md).
 
 Working notes, diagnostics and the earlier, longer README (all benchmark notes, the OAM subset and model-size
 screening, the RACE_LR local tests, the LAMMPS validation tables) were removed from `main` on 2026-11-16. They are
@@ -333,7 +340,7 @@ python -m race_v2.training.train configs/base/race_v2_base_recipe.json
 # prediction (float64 inference of a float32-trained model: BAM_PREDICT_X64=1)
 python -m race_v2.inference.predict --help
 # ASE calculator (energy, forces, stress; float64 and core exclusion on by default):
-#   from race_v2.inference.predict import ase_calculator; atoms.calc = ase_calculator('ckpt.pkl')
+#   from race_v2 import RACEv2Calculator; atoms.calc = RACEv2Calculator('ckpt.pkl')
 # molecular dynamics
 python -m race_v2.inference.md_run --help
 # unit tests

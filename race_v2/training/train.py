@@ -208,6 +208,13 @@ Config keys (in addition to the model hyper-parameters, see README):
                        is appended, so a resumed run continues the uninterrupted one       (default false)
     ckpt_last_every  : epochs between <ckpt>.last.pkl saves (0 = never)          (default 25)
     eval_test_every  : epochs between test-set evaluations    (default 100)
+    log_config       : columns of the epoch table, written by the Logger of BAM-torch (v1) (training/logger.py) to
+                       log_file and to stdout.  Default (the BAM-torch table) {"step": ["date", "epoch"],
+                       "train": ["loss", "loss_e", "loss_f"], "valid": ["loss", "loss_e", "loss_f"], "lr": ["lr"]}.
+                       More columns: step "time(s)" (of the epoch); train "aux", "grad" (mean gradient norm);
+                       valid "loss_s" (with stress_loss), "E_RMSE", "E_MAE" (total energy, meV), "F_RMSE", "F_MAE"
+                       (meV/A).  loss = weighted sum, loss_e / loss_f / loss_s = the unweighted terms
+    log_length       : "simple" (5 significant digits, default) | "precise" (10); old name log_precision
 """
 
 from typing import Dict, Any, List
@@ -232,7 +239,7 @@ from race_v2.data.xyz_graphs import (
     split_train_valid, GraphListDataset, atomic_numbers_to_indices,
 )
 from race_v2.models.nequip import Nequip
-from race_v2.training.logger import Logger
+from race_v2.training.logger import Logger, date
 from race_v2.models.race import RACE
 from race_v2.training.utils import (
     replicate,
@@ -1221,6 +1228,9 @@ def train(cfg: Dict):
     # multi-node data parallel (review §13): one JAX process per node or per GPU, launched by srun with
     # BAM_DISTRIBUTED=1 (race_v2/__init__.py starts jax.distributed); no-op for a single process
     init_distributed()
+    # the force / stress loss needs second derivatives: the custom edge kernel (BAM_EDGE_TP=csr) is inference-only
+    from race_v2.kernels.edge_tp import require_first_order_context
+    require_first_order_context("train")
     if os.environ.get("BAM_STACK_DUMP_SECS"):
         # debugging hangs (e.g. a multi-process collective): print every thread's stack periodically
         import faulthandler
@@ -1597,17 +1607,28 @@ def train(cfg: Dict):
 
     _log(f"\nStarting training: epochs {start_epoch+1}..{n_epochs}, "
          f"{n_stream if stream_mode else len(base_loader)} batches/epoch, loss_type={loss_type}")
-    _log("Columns: train losses are the weighted loss terms (eV units as in the loss); "
-         "valid errors are total-energy meV and meV/A on the held-out split (EMA weights).")
-    tlog = Logger(
-        groups={"step": ["epoch", "time"],
-                "train": ["loss", "E_loss", "F_loss", "aux", "grad"],
-                "valid": ["loss", "E_RMSE", "F_RMSE", "E_MAE", "F_MAE"],
-                "lr": ["lr", "wE", "wF"]},
-        fout=fout, precision=_get(cfg, 'log_precision', 'simple'), echo=False,
-        units={"E_RMSE": "meV", "F_RMSE": "meV/A", "E_MAE": "meV", "F_MAE": "meV/A"},
-    )
-    tlog.print_head()
+    _log("Columns: LOSS = weighted sum of the loss terms, <loss type>_E / _F = the unweighted energy / force terms (eV units "
+         "as in the loss); VALID: the held-out split with the EMA weights.  log_config adds time(s), aux, grad, "
+         "E_RMSE / E_MAE (total energy, meV), F_RMSE / F_MAE (meV/A).")
+    _log(f"Loss weights: {loss_weights_for_epoch(cfg, start_epoch)}")
+    # The epoch table: the Logger of BAM-torch (v1).  It writes to the log file and to stdout, so only process 0 has one.
+    log_config = _get(cfg, 'log_config', None) or {          # the default of BAM-torch (base_trainer.configure_logger_head)
+        "step": ["date", "epoch"],
+        "train": ["loss", "loss_e", "loss_f"],
+        "valid": ["loss", "loss_e", "loss_f"],
+        "lr": ["lr"]}
+    _cols = [["date", "epoch", "time(s)"], ["loss", "loss_e", "loss_f", "aux", "grad"],
+             ["loss", "loss_e", "loss_f"] + (["loss_s"] if use_stress else []) + ["E_RMSE", "F_RMSE", "E_MAE", "F_MAE"],
+             ["lr"]]
+    _groups = [list(v) for v in log_config.values()]
+    if (len(_groups) != 4 or _groups[0][:1] != ["date"] or _groups[3] != ["lr"]
+            or any(c not in ok for g, ok in zip(_groups, _cols) for c in g)):
+        raise ValueError(f"log_config: four groups (step, train, valid, lr), step starting with 'date', lr = ['lr']; "
+                         f"columns to choose from: {_cols}; got {log_config}")
+    tlog = Logger(log_config, {k: loss_type for k in ('energy_loss', 'force_loss', 'stress_loss')},
+                  _get(cfg, 'log_length', None) or _get(cfg, 'log_precision', 'simple'), fout) if rank0 else None
+    if rank0:
+        tlog.print_logger_head()
     global_step = int(to_host(step))
     if getattr(build_model, 'cosine_fn', None) is not None:
         print(f"LR at the start: step {global_step}, factor {float(build_model.cosine_fn(global_step)):.5f}, "
@@ -1623,7 +1644,7 @@ def train(cfg: Dict):
             # New loss-schedule stage: the validation loss changes scale, so the
             # best-checkpoint tracking and the plateau counter must restart
             # (the LR scale itself is kept).
-            tlog.message(f"--- loss schedule stage change at epoch {epoch+1}: {prev_weights} -> {weights}")
+            _log(f"--- loss schedule stage change at epoch {epoch+1}: {prev_weights} -> {weights}")
             best_val_loss = math.inf
             old_sched = unreplicate_pytree(schedule_state)
             fresh = schedule.init(unreplicate_pytree(params))
@@ -1684,7 +1705,7 @@ def train(cfg: Dict):
                                                         acc['grad'], acc['applied'])
         epoch_time = time.time() - epoch_start
         if stream_mode and _get(cfg, 'log_verbose', False):
-            tlog.message(f"  stream cursor: data epoch {stream_steps.cursor[0]} step {stream_steps.cursor[1]}")
+            _log(f"  stream cursor: data epoch {stream_steps.cursor[0]} step {stream_steps.cursor[1]}")
 
         e_loss = acc['energy'] / max(acc_graphs, 1)
         f_loss = acc['force'] / max(3 * acc_atoms, 1)
@@ -1695,26 +1716,27 @@ def train(cfg: Dict):
 
         val_metrics = _evaluate(valid_dataset, ema_params, weights)
         val_loss = val_metrics['total_loss']
-        tlog.print_row(
-            {"epoch": epoch + 1, "time": epoch_time},
-            {"loss": t_loss, "E_loss": e_loss, "F_loss": f_loss, "aux": acc['aux'] / max(n_steps, 1),
-             "grad": acc_grad / max(n_steps, 1)},
-            {"loss": val_loss, "E_RMSE": val_metrics['energy_rmse_total'] * 1e3,
-             "F_RMSE": val_metrics['force_rmse'] * 1e3, "E_MAE": val_metrics['energy_mae_total'] * 1e3,
-             "F_MAE": val_metrics['force_mae'] * 1e3},
-            {"lr": lr_now, "wE": weights['energy_weight'], "wF": weights['force_weight']},
-        )
+        if rank0:
+            tlog.print_epoch_loss(
+                {"date": date(), "epoch": epoch + 1, "time(s)": f"{epoch_time:.1f}"},
+                {"loss": t_loss, "loss_e": e_loss, "loss_f": f_loss, "aux": acc['aux'] / max(n_steps, 1),
+                 "grad": acc_grad / max(n_steps, 1)},
+                {"loss": val_loss, "loss_e": val_metrics['energy_loss'], "loss_f": val_metrics['force_loss'],
+                 "loss_s": val_metrics['stress_loss'] if use_stress else 0.0,
+                 "E_RMSE": val_metrics['energy_rmse_total'] * 1e3, "F_RMSE": val_metrics['force_rmse'] * 1e3,
+                 "E_MAE": val_metrics['energy_mae_total'] * 1e3, "F_MAE": val_metrics['force_mae'] * 1e3},
+                lr_now)
         if use_stress:
             # the unweighted terms of the validation loss (the row above has only their weighted sum; the training
             # LOSS column is wE*E + wF*F without the stress term)
-            tlog.message(f"  valid loss terms epoch {epoch + 1}: E {val_metrics['energy_loss']:.4e}  "
-                         f"F {val_metrics['force_loss']:.4e}  S {val_metrics['stress_loss']:.4e}  "
-                         f"S_RMSE {val_metrics['stress_rmse_comp'] * 160.21766:.3f} GPa  "
-                         f"E_MAE {val_metrics['energy_mae'] * 1e3:.2f} meV/atom")
+            _log(f"  valid loss terms epoch {epoch + 1}: E {val_metrics['energy_loss']:.4e}  "
+                 f"F {val_metrics['force_loss']:.4e}  S {val_metrics['stress_loss']:.4e}  "
+                 f"S_RMSE {val_metrics['stress_rmse_comp'] * 160.21766:.3f} GPa  "
+                 f"E_MAE {val_metrics['energy_mae'] * 1e3:.2f} meV/atom")
         if dens_cfg and ((epoch + 1) % 10 == 0 or epoch == start_epoch):
-            tlog.message(f"  DeNS epoch {epoch+1}: weight {dens_w:.3e} noise L2MAE over the corrupted atoms "
-                         f"{acc['dens_sum'] / max(acc['dens_count'], 1.0):.4f} ({acc['dens_count']:.0f} atoms) "
-                         f"un-clipped steps {acc_applied / max(n_steps, 1):.3f}")
+            _log(f"  DeNS epoch {epoch+1}: weight {dens_w:.3e} noise L2MAE over the corrupted atoms "
+                 f"{acc['dens_sum'] / max(acc['dens_count'], 1.0):.4f} ({acc['dens_count']:.0f} atoms) "
+                 f"un-clipped steps {acc_applied / max(n_steps, 1):.3f}")
 
         unrep_params = unreplicate_pytree(params)
         _, new_schedule = schedule.update(
@@ -1743,16 +1765,16 @@ def train(cfg: Dict):
             if rank0:
                 save_checkpoint(best_state, ckpt_name)
             if _get(cfg, 'log_verbose', False):
-                tlog.message(f"  *** new best val loss {best_val_loss:.6f} "
-                             f"(improved by {improvement:.6f}) -> {ckpt_name}")
+                _log(f"  *** new best val loss {best_val_loss:.6f} "
+                     f"(improved by {improvement:.6f}) -> {ckpt_name}")
         elif _get(cfg, 'log_verbose', False):
-            tlog.message(f"  no improvement for {int(new_schedule.plateau_count)} evaluations "
-                         f"(best: {best_val_loss:.6f})")
+            _log(f"  no improvement for {int(new_schedule.plateau_count)} evaluations "
+                 f"(best: {best_val_loss:.6f})")
 
         if eval_test_every > 0 and (epoch + 1) % eval_test_every == 0:
             for name, ds in test_sets.items():
                 tm = _evaluate(ds, ema_params, weights)
-                tlog.message(f"  Test[{name}] (EMA, epoch {epoch+1}) | {_fmt_metrics(tm)}")
+                _log(f"  Test[{name}] (EMA, epoch {epoch+1}) | {_fmt_metrics(tm)}")
 
         last_every = int(_get(cfg, 'ckpt_last_every', 25))
         if last_every > 0 and ((epoch + 1) % last_every == 0 or epoch + 1 == n_epochs):
@@ -1769,7 +1791,8 @@ def train(cfg: Dict):
                     save_checkpoint(last_state, str(Path(ckpt_name).with_suffix(f'.last_e{epoch + 1}.pkl')))
             del last_state
 
-    tlog.rule()
+    if rank0:
+        _log(tlog.get_seperator())
     _log(f"Training finished in {(time.time()-t_train_start)/3600:.2f} h")
     _barrier("final_ckpt")      # the best checkpoint is written by process 0
 

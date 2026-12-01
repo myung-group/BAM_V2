@@ -80,6 +80,10 @@ packages = [
     "race_v2.eval",
     "race_v2.export",
     "race_v2.inference",
+    "race_v2.kernels",
+    "race_v2.kernels.edge_tp",
+    "race_v2.kernels.node_tp",
+    "race_v2.kernels.radial_mlp",
     "race_v2.models",
     "race_v2.training",
     "race_v2_torch",
@@ -88,8 +92,8 @@ packages = [
 [tool.setuptools.package-dir]
 race_v2_torch = "race_v2_torch/race_v2_torch"
 
-# Data files read at run time: the core exclusion table of the ASE calculators' default (race_v2/resources) and the
-# element tables of the PyTorch port.
+# Data files read at run time: the core exclusion table of the ASE calculators' default (race_v2/resources), the CUDA
+# sources of the custom kernels (race_v2/kernels, compiled on first use) and the element tables of the PyTorch port.
 [tool.setuptools.package-data]
-race_v2 = ["models/atomic_shells.json", "resources/*.json"]
+race_v2 = ["models/atomic_shells.json", "resources/*.json", "kernels/edge_tp/*.cuh", "kernels/edge_tp/*.h", "kernels/radial_mlp/*.cu", "kernels/radial_mlp/*.cuh"]
 race_v2_torch = ["data/*.json"]

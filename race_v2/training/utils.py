@@ -531,6 +531,10 @@ def compute_loss(
         cov_mode: force covariance layout of the model ('scalar6' | 'irreps').
         beta_nll: beta of beta-NLL (only for loss_type='gauss_nll'; 0 = plain).
     """
+    # training differentiates the forces / stress once more (parameter gradients): the custom edge kernel
+    # (BAM_EDGE_TP=csr, first derivatives only) must not be used -> cue, the default; refuse csr loudly
+    from race_v2.kernels.edge_tp import require_first_order_context
+    require_first_order_context("compute_loss (training)")
     model = nnx.merge(graphdef, params)
     results = model(batch)
     t = _loss_terms(results, batch, huber_delta, loss_type, periodic, cov_mode, beta_nll,

@@ -1,5 +1,7 @@
 <p align="center"><img src="docs/bam_v2_logo.png" alt="BAM Package V2: Bayesian Atoms Modelling" width="560"></p>
 
+<p align="center"><b>Website: <a href="https://bam-ai.org">bam-ai.org</a></b> · models, documentation, tutorials and MD integrations</p>
+
 # RACE v2
 
 > **Branch notice (2026-11-16).** `main` now holds the RACE v2 code in a new layout (python package `race_v2`).
